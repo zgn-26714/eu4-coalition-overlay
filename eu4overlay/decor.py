@@ -13,6 +13,8 @@ import math
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+from .font_discovery import find_font
+
 
 def _lerp(a, b, t):
     return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
@@ -99,23 +101,35 @@ def brand_mark(size: int = 26) -> Image.Image:
 
 
 # --------------------------------------------------------------------------- ring centre readout
-_CENTER_FONTS = {
-    "cn": "C:/Windows/Fonts/msyh.ttc",
-    "cn_b": "C:/Windows/Fonts/msyhbd.ttc",
-    "num": "C:/Windows/Fonts/bahnschrift.ttf",
+_CENTER_FONT_CANDIDATES = {
+    "cn": ("msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc", "arial.ttf"),
+    "cn_b": ("msyhbd.ttc", "msyh.ttc", "simhei.ttf", "arialbd.ttf"),
+    "num": ("bahnschrift.ttf", "segoeuib.ttf", "arialbd.ttf", "msyhbd.ttc"),
 }
 
 
 def _center_font(kind: str, px: int):
     from PIL import ImageFont
 
-    font = ImageFont.truetype(_CENTER_FONTS[kind], max(6, int(px)))
-    if kind == "num":
+    size = max(6, int(px))
+    for filename in _CENTER_FONT_CANDIDATES.get(kind, _CENTER_FONT_CANDIDATES["cn"]):
+        path = find_font(filename)
+        if path is None:
+            continue
         try:
-            font.set_variation_by_name("Bold")
+            font = ImageFont.truetype(str(path), size)
         except Exception:
-            pass
-    return font
+            continue
+        if kind == "num":
+            try:
+                font.set_variation_by_name("Bold")
+            except Exception:
+                pass
+        return font
+    try:
+        return ImageFont.load_default(size=size)
+    except Exception:
+        return ImageFont.load_default()
 
 
 @lru_cache(maxsize=32)

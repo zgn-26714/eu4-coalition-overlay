@@ -62,14 +62,23 @@ def _check_win32(ok: bool, what: str) -> None:
         raise OSError(f"{what} failed: WinError {err}: {ctypes.FormatError(err)}")
 
 
+def _is_eu4_process(proc: object) -> bool:
+    """Match the game name without assuming every process exposes a string."""
+    info = getattr(proc, "info", None)
+    if not isinstance(info, dict):
+        return False
+    name = info.get("name")
+    return isinstance(name, str) and name.lower() == "eu4.exe"
+
+
 class Remote:
     def __init__(self, access: int = PROCESS_VM_READ | PROCESS_QUERY_INFORMATION) -> None:
         if access != (PROCESS_VM_READ | PROCESS_QUERY_INFORMATION):
             raise ValueError("runtime_probe.Remote is read-only; refusing extra access rights")
         procs = [
             p
-            for p in psutil.process_iter(["pid", "name", "create_time"])
-            if p.info["name"].lower() == "eu4.exe"
+            for p in psutil.process_iter(["pid", "name"])
+            if _is_eu4_process(p)
         ]
         if len(procs) != 1:
             raise RuntimeError(f"expected one eu4.exe, found {len(procs)}")

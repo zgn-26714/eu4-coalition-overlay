@@ -19,10 +19,11 @@ import queue
 import re
 import sys
 import tempfile
-import time
 from ctypes import wintypes
 from pathlib import Path
 
+from . import __version__
+from .applog import get_logger, resolve_log_dir
 from .coalition_api import CoalitionPoller, DEFAULT_COALITION_API_URL
 from .coalition_card import CoalitionCard
 from .hotkeys import HotkeyListener, parse_hotkey
@@ -46,14 +47,10 @@ def _temp_path(name: str) -> Path:
 
 
 def log_message(message: str, *, log_file: Path | None = None) -> None:
-    """Best-effort logging (pythonw has no console). Never raises."""
-    try:
-        path = log_file or _temp_path("eu4_development_overlay.log")
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(f"[{stamp}] {message}\n")
-    except Exception:
-        pass
+    """Backward-compatible best-effort wrapper around the rotating app logger."""
+    from .applog import log_message as _log_message
+
+    _log_message(str(message), log_file=log_file)
 
 
 def _set_dpi_awareness() -> None:
@@ -270,7 +267,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--y", type=int, default=None, help="--coalition-y 的别名")
     parser.add_argument("--margin-x", type=int, default=24, help="默认靠右时距屏幕右缘的像素数（默认 24）")
     parser.add_argument("--margin-y", type=int, default=92, help="默认顶部距屏幕顶端的像素数（默认 92）")
-    parser.add_argument("--save", default=None, help="传给包围网服务的 EU4 存档路径或目录（可选）")
+    parser.add_argument("--save", default=None, help="传给包围网服务的 EU4 存档路径或目录（默认自动寻找最新存档）")
+    parser.add_argument("--game-dir", default=None, help="EU4 游戏安装目录（默认通过 Steam 自动发现；兼容 EU4_GAME_DIR）")
+    parser.add_argument("--user-dir", default=None, help="EU4 用户数据目录（默认通过 Windows Documents 自动发现；兼容 EU4_USER_DIR）")
+    parser.add_argument("--log-dir", default=None, help="本地日志目录（默认 LOCALAPPDATA 下 EU4CoalitionOverlay\\logs；兼容 EU4_LOG_DIR）")
     parser.add_argument("--node-path", default=None, help="启动包围网服务所用的 node.exe（默认自动查找随包运行时）")
     parser.add_argument("--toggle-key", default=os.environ.get("EU4_OVERLAY_TOGGLE_KEY", DEFAULT_TOGGLE_KEY))
     parser.add_argument("--quit-key", default=os.environ.get("EU4_OVERLAY_QUIT_KEY", DEFAULT_QUIT_KEY))
@@ -283,6 +283,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    log_dir = resolve_log_dir(args.log_dir)
+    args.log_dir = str(log_dir)
+    logger = get_logger(log_dir)
     if args.coalition_x is None and args.x is not None:
         args.coalition_x = args.x
     if args.coalition_y is None and args.y is not None:
@@ -294,11 +297,13 @@ def main(argv: list[str] | None = None) -> int:
         parse_hotkey(args.toggle_key)
         parse_hotkey(args.quit_key)
     except ValueError as exc:
+        logger.error("hotkey.invalid", str(exc), toggle=args.toggle_key, quit=args.quit_key)
         print(f"无效热键：{exc}", file=sys.stderr)
         return 2
 
     instance = SingleInstance(args.instance_id)
     if not instance.acquire():
+        logger.info("app.already_running", "another overlay instance holds the mutex", instance_id=args.instance_id)
         return 0
 
     # Record the foreground window before Tk initialization; creating the Tk
@@ -312,43 +317,57 @@ def main(argv: list[str] | None = None) -> int:
 
     _set_dpi_awareness()
     actions: "queue.Queue[str]" = queue.Queue()
-    logger = lambda message: log_message(message, log_file=_temp_path("eu4_development_overlay.log"))
-    log_message(
-        f"starting pid={os.getpid()} coalition_api={args.coalition_api_url} "
-        f"toggle={args.toggle_key} quit={args.quit_key} (coalition-only mode)"
+    logger.info(
+        "app.start",
+        f"starting pid={os.getpid()} coalition_api={args.coalition_api_url}",
+        pid=os.getpid(),
+        version=__version__,
+        log_dir=str(log_dir),
+        log_file=str(logger.path),
+        python=sys.executable,
+        save=args.save,
+        game_dir=args.game_dir,
+        user_dir=args.user_dir,
+        node_path=args.node_path,
+        toggle=args.toggle_key,
+        quit=args.quit_key,
     )
 
     poller = CoalitionPoller(
         args.coalition_api_url,
         args.coalition_poll_ms,
         autostart_backend=not args.no_autostart,
-        log=logger,
+        log=logger.__call__,
+        log_event=logger.log,
         save_path=args.save,
         node_path=args.node_path,
+        game_dir=args.game_dir,
+        user_dir=args.user_dir,
+        log_dir=str(log_dir),
     )
     listener: HotkeyListener | None = None
     host: CoalitionHost | None = None
     try:
         listener = HotkeyListener(
-            [("toggle", args.toggle_key), ("quit", args.quit_key)], actions, logger
+            [("toggle", args.toggle_key), ("quit", args.quit_key)], actions, logger.__call__
         ).start()
         poller.start()
-        host = CoalitionHost(args, poller, actions, logger, previous_foreground=previous_foreground)
+        host = CoalitionHost(args, poller, actions, logger.__call__, previous_foreground=previous_foreground)
         if args.show:
             host.show()
         if listener.errors:
-            log_message("hotkey registration errors: " + " | ".join(listener.errors))
+            logger.warning("hotkey.registration_errors", "hotkey registration errors", errors=" | ".join(listener.errors))
         if args.exit_after_ms > 0:
             host.root.after(int(args.exit_after_ms), host._shutdown)
         host.root.mainloop()
     except Exception as exc:  # keep a traceback in the log when launched under pythonw
-        log_message(f"fatal: {type(exc).__name__}: {exc}")
         try:
             import traceback
 
-            log_message(traceback.format_exc().replace("\n", " | "))
+            detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
         except Exception:
-            pass
+            detail = ""
+        logger.error("app.fatal", f"{type(exc).__name__}: {exc}", exc_type=type(exc).__name__, exc_message=str(exc), traceback=detail)
         return 1
     finally:
         if listener is not None:
@@ -360,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
         instance.release()
+        logger.info("app.stop", "overlay stopped", pid=os.getpid())
     return 0
 
 

@@ -4,6 +4,7 @@
 !/.gitignore
 !/start-overlay.cmd
 !/stop-overlay.cmd
+!/collect-diagnostics.cmd
 !/eu4overlay/
 !/eu4coalition/
 !/runtime/

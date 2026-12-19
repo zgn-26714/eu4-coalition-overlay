@@ -1,4 +1,4 @@
-﻿"""Turntable state for the interactive 3D strength ring (pure Python, no Tk).
+"""Turntable state for the interactive 3D strength ring (pure Python, no Tk).
 
 The card feeds pointer/tick events into :class:`OrbitState`; the renderer only
 receives ``(yaw, elev)``.  Keeping the motion logic separate makes the
@@ -123,8 +123,9 @@ class OrbitState:
         if abs(dx) + abs(dy) > 0.5:
             self.dragged = True
         self.yaw += dx * YAW_PER_PX
-        # Drag up -> look more from above; drag down -> flatter, more side-on.
-        self.elev = _clamp(self.elev - dy * ELEV_PER_PX, MIN_ELEV, MAX_ELEV)
+        # Drag down -> look more from above (the ring tilts down with the
+        # pointer); drag up -> flatter, more side-on.
+        self.elev = _clamp(self.elev + dy * ELEV_PER_PX, MIN_ELEV, MAX_ELEV)
         instant = _clamp((dx * YAW_PER_PX) / dt, -MAX_INERTIA, MAX_INERTIA)
         self.vel = 0.55 * self.vel + 0.45 * instant
         self._last_interaction = now
@@ -176,4 +177,3 @@ class OrbitState:
             self.elev = DEFAULT_ELEV
             self.vel = 0.0
         self._last_interaction = now
-

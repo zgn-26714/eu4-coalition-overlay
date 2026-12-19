@@ -107,13 +107,13 @@ view, depends only on Pillow + numpy.
 from __future__ import annotations
 
 import math
-import os
 import random
 from functools import lru_cache
-from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+from .font_discovery import font_directories
 
 SS = 2
 
@@ -135,7 +135,7 @@ LIGHT = {
     "runtime_border": "#C3D5EE",
 }
 
-_FONT_DIRS = [Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts", Path("C:/Windows/Fonts")]
+_FONT_DIRS = font_directories()
 
 
 def _theme(theme) -> dict:
@@ -321,10 +321,21 @@ CAP_STOPS = [(0.00, "#FFF3C9"), (0.28, "#FFDC90"), (0.52, "#FFC076"), (0.78, "#F
 JADE_STOPS = [(0.00, "#F6FFFC"), (0.16, "#D2FAF0"), (0.34, "#8FEBDA"), (0.55, "#46D3BE"),
               (0.74, "#1DB5A4"), (0.88, "#0D9389"), (1.00, "#0A716E")]
 SAUCER_STOPS = [(0.00, "#ECFCF6"), (0.22, "#C2F0E2"), (0.48, "#8EDDCC"), (0.72, "#5BC1B0"), (1.00, "#3A9D92")]
+SLATE_STOPS = [(0.00, "#DDE6F0"), (0.22, "#C2D0E0"), (0.48, "#A2B4C9"), (0.74, "#8498B0"),
+               (1.00, "#657A94")]
+SLATE_CORE_STOPS = [(0.00, "#F8FAFD"), (0.35, "#E2EAF3"), (0.70, "#BDCBDA"), (1.00, "#94A6BC")]
+SLATE_CAP_STOPS = [(0.00, "#F7FAFD"), (0.30, "#D9E3EE"), (0.58, "#BFCDDD"), (0.82, "#A3B5C9"),
+                   (1.00, "#879BB2")]
+SLATE_ORB_STOPS = [(0.00, "#FFFFFF"), (0.16, "#EEF3F9"), (0.34, "#CFDAE7"), (0.55, "#ADBDD0"),
+                   (0.74, "#91A4BA"), (0.88, "#788DA6"), (1.00, "#60758F")]
+SLATE_SAUCER_STOPS = [(0.00, "#F4F7FB"), (0.22, "#D8E1EC"), (0.48, "#B9C6D6"), (0.72, "#9BAEC2"),
+                      (1.00, "#7E92AA")]
 
 
-def _hot_pillar(canvas, K, clip, cx, yb, yt, hw):
+def _hot_pillar(canvas, K, clip, cx, yb, yt, hw, neutral=False):
     """One molten-heart crystal pillar: ruby glass body, lava core, gold cap."""
+    # neutral=True paints the same cut-crystal pillar in blue-grey slate for
+    # the aggregated page-2 Other average (never a real molten-heart actor).
     cap_ry = hw * 0.36
     bulge = hw * 0.34
     ty = yt + cap_ry
@@ -355,7 +366,7 @@ def _hot_pillar(canvas, K, clip, cx, yb, yt, hw):
     # ---- glass body: vertical heat gradient × cylindrical lighting
     hbody = max(1.0, yb - ty)
     t = np.clip((py - ty) / hbody, 0.0, 1.0)
-    base = _gradient(FIRE_STOPS, t)
+    base = _gradient(SLATE_STOPS if neutral else FIRE_STOPS, t)
     d = np.clip(dx / hw, -1.0, 1.0)
     # cut-crystal prism: three visible vertical planes meeting at crisp creases
     face_l = 0.80 + 0.15 * np.clip((-0.50 - d) / 0.50, 0.0, 1.0)
@@ -369,11 +380,11 @@ def _hot_pillar(canvas, K, clip, cx, yb, yt, hw):
     # ---- incandescent core (lava lamp inside the crystal)
     v_core = 0.90 * np.exp(-((t - 0.20) / 0.31) ** 2) + 0.24 * np.exp(-((t - 0.72) / 0.19) ** 2)
     h_core = np.exp(-((d + 0.02) / 0.37) ** 2)
-    screen(_gradient(CORE_STOPS, t), np.clip(v_core * h_core * 0.86, 0.0, 0.84))
+    screen(_gradient(SLATE_CORE_STOPS if neutral else CORE_STOPS, t), np.clip(v_core * h_core * 0.86, 0.0, 0.84))
 
     # ---- warm ruby glow pooling at the foot
     foot = np.exp(-((t - 0.93) / 0.08) ** 2) * np.exp(-((d + 0.02) / 0.38) ** 2) * 0.24
-    screen(_f32(255, 150, 112), foot)
+    screen(_f32(192, 207, 225) if neutral else _f32(255, 150, 112), foot)
 
     # ---- left specular streaks
     g_spec = np.exp(-((t - 0.14) / 0.20) ** 2)
@@ -385,16 +396,16 @@ def _hot_pillar(canvas, K, clip, cx, yb, yt, hw):
 
     # soft sheen on the dark left bevel keeps it glassy rather than flat
     bevel = np.exp(-((d + 0.74) / 0.075) ** 2) * np.exp(-((t - 0.16) / 0.24) ** 2) * 0.34
-    screen(_f32(255, 190, 170), bevel)
+    screen(_f32(224, 234, 246) if neutral else _f32(255, 190, 170), bevel)
 
     # ---- warm rim light on the right edge
     rim = np.exp(-((d - 0.80) / 0.080) ** 2) * np.exp(-((t - 0.20) / 0.28) ** 2) * 0.58
-    screen(_f32(255, 217, 160), rim)
+    screen(_f32(244, 249, 255) if neutral else _f32(255, 217, 160), rim)
 
     # ---- molten crown (top face)
     cap_vis = np.clip(cov_top * clip_s, 0.0, 1.0)
     tc = (np.clip(dx / hw, -1.0, 1.0) + 1.0) * 0.5
-    cap_rgb = _gradient(CAP_STOPS, tc)
+    cap_rgb = _gradient(SLATE_CAP_STOPS if neutral else CAP_STOPS, tc)
     sub += (cap_rgb - sub) * cap_vis[..., None]
 
     def cap_over(rgb, alpha):
@@ -403,11 +414,15 @@ def _hot_pillar(canvas, K, clip, cx, yb, yt, hw):
 
     # dark contour ring
     edge = np.clip(cov_top - _ellipse_cov(px, py, cx, ty, hw - 0.55, cap_ry - 0.42, K), 0.0, 1.0)
-    cap_over(_f32(122, 16, 44), edge * 0.42)
+    cap_over(_f32(74, 92, 114) if neutral else _f32(122, 16, 44), edge * 0.42)
 
     # inner bright "molten table"
     inner = _ellipse_cov(px, py, cx - 0.05 * hw, ty + 0.02, hw * 0.62, cap_ry * 0.56, K)
-    inner_rgb = _gradient([(0.0, "#FFFFF6"), (0.5, "#FFF8D6"), (1.0, "#FFE7A4")], tc)
+    inner_rgb = _gradient(
+        [(0.0, "#FFFFFF"), (0.5, "#F1F5FA"), (1.0, "#DCE5F0")] if neutral
+        else [(0.0, "#FFFFF6"), (0.5, "#FFF8D6"), (1.0, "#FFE7A4")],
+        tc,
+    )
     cap_over(inner_rgb, inner * 0.94)
 
     # top-left crescent highlight on the rim
@@ -419,11 +434,12 @@ def _hot_pillar(canvas, K, clip, cx, yb, yt, hw):
     cap_over(_f32(255, 255, 255), glint * 0.95)
 
 
-def _jade_bead(canvas, K, clip, cx, yb, r, calm_gain=1.0):
+def _jade_bead(canvas, K, clip, cx, yb, r, calm_gain=1.0, neutral=False):
     """A small polished jade/celadon bead resting on a glass saucer (calm state)."""
     cy = yb - r * 0.80
     # soft cool halo
-    _blob(canvas, K, clip, cx, cy, r * 2.75, r * 2.25, _c("#67DDC8"), 0.32 * calm_gain, decay=2.3)
+    _blob(canvas, K, clip, cx, cy, r * 2.75, r * 2.25,
+          _c("#9DB0C7") if neutral else _c("#67DDC8"), 0.32 * calm_gain, decay=2.3)
 
     # ---------------- saucer
     reg = _region(canvas, K, cx - r * 2.05, yb - r * 0.80, cx + r * 2.05, yb + r * 1.00)
@@ -437,7 +453,7 @@ def _jade_bead(canvas, K, clip, cx, yb, r, calm_gain=1.0):
         vis_s = np.clip(cov_s * clip_s, 0.0, 1.0)
         ts = np.clip((dx / srx + 1.0) * 0.5, 0.0, 1.0)
         tyv = np.clip((py - sy) / sry * 0.5 + 0.5, 0.0, 1.0)
-        sac_rgb = _gradient(SAUCER_STOPS, ts) * (1.06 - 0.18 * tyv)[..., None]
+        sac_rgb = _gradient(SLATE_SAUCER_STOPS if neutral else SAUCER_STOPS, ts) * (1.06 - 0.18 * tyv)[..., None]
         sub += (sac_rgb - sub) * vis_s[..., None]
 
         def s_over(rgb, alpha):
@@ -446,13 +462,13 @@ def _jade_bead(canvas, K, clip, cx, yb, r, calm_gain=1.0):
 
         # rim contour
         s_edge = np.clip(cov_s - _ellipse_cov(px, py, cx, sy, srx - 0.55, sry - 0.40, K), 0.0, 1.0)
-        s_over(_f32(38, 137, 128), s_edge * 0.50)
+        s_over(_f32(77, 93, 113) if neutral else _f32(38, 137, 128), s_edge * 0.50)
         # recessed seat
         seat = _ellipse_cov(px, py, cx, sy - r * 0.04, srx * 0.70, sry * 0.60, K)
-        s_over(_f32(44, 144, 134), seat * 0.42)
+        s_over(_f32(110, 125, 145) if neutral else _f32(44, 144, 134), seat * 0.42)
         # glossy top-left rim
         s_cres = np.clip(cov_s - _ellipse_cov(px, py, cx + 0.45, sy + 0.30, srx, sry, K), 0.0, 1.0)
-        s_over(_f32(240, 255, 250), s_cres * 0.68)
+        s_over(_f32(247, 250, 255) if neutral else _f32(240, 255, 250), s_cres * 0.68)
 
     # ---------------- orb
     reg = _region(canvas, K, cx - r * 1.25, cy - r * 1.25, cx + r * 1.25, cy + r * 1.25)
@@ -465,7 +481,7 @@ def _jade_bead(canvas, K, clip, cx, yb, r, calm_gain=1.0):
 
     # orb contact shadow on the saucer
     sh = _ellipse_cov(px, py, cx + 0.10 * r, cy + r * 0.86, r * 1.06, r * 0.30, K)
-    sub += (_f32(20, 106, 102) - sub) * np.clip(sh * 0.42 * clip_s, 0, 1)[..., None]
+    sub += ((_f32(70, 84, 104) if neutral else _f32(20, 106, 102)) - sub) * np.clip(sh * 0.42 * clip_s, 0, 1)[..., None]
 
     cov_o = _ellipse_cov(px, py, ocx, ocy, r, r, K)
     vis_o = np.clip(cov_o * clip_s, 0.0, 1.0)
@@ -482,12 +498,12 @@ def _jade_bead(canvas, K, clip, cx, yb, r, calm_gain=1.0):
 
     hx, hy = ocx - 0.33 * r, ocy - 0.36 * r
     q = np.clip(np.sqrt((px - hx) ** 2 + (py - hy) ** 2) / (r * 1.72), 0.0, 1.0)
-    orb_rgb = _gradient(JADE_STOPS, q)
+    orb_rgb = _gradient(SLATE_ORB_STOPS if neutral else JADE_STOPS, q)
     sub += (orb_rgb - sub) * vis_o[..., None]
 
     # deep teal rim
     o_edge = np.clip(cov_o - _ellipse_cov(px, py, ocx, ocy, r - 0.55, r - 0.55, K), 0.0, 1.0)
-    o_over(_f32(5, 78, 78), o_edge * 0.50)
+    o_over(_f32(58, 75, 97) if neutral else _f32(5, 78, 78), o_edge * 0.50)
 
     # inner glass caustic on the lower-right
     rho = np.sqrt(((px - ocx) / r) ** 2 + ((py - ocy) / r) ** 2)
@@ -495,13 +511,13 @@ def _jade_bead(canvas, K, clip, cx, yb, r, calm_gain=1.0):
     ny = (py - ocy) / max(r, 1e-3)
     direction = np.clip(nx * 0.45 + ny * 0.85, 0.0, 1.0)
     caustic = np.exp(-((rho - 0.70) / 0.11) ** 2) * direction * 0.55
-    o_screen(_f32(178, 255, 238), caustic * vis_o)
+    o_screen(_f32(230, 240, 251) if neutral else _f32(178, 255, 238), caustic * vis_o)
 
     # specular highlights
     spec = _ellipse_cov(px, py, ocx - 0.35 * r, ocy - 0.38 * r, r * 0.25, r * 0.16, K)
     o_over(_f32(255, 255, 255), spec * 0.96)
     spec2 = _ellipse_cov(px, py, ocx + 0.30 * r, ocy + 0.18 * r, r * 0.075, r * 0.16, K)
-    o_over(_f32(240, 255, 250), spec2 * 0.50)
+    o_over(_f32(249, 251, 255) if neutral else _f32(240, 255, 250), spec2 * 0.50)
 
 
 def _star(canvas, K, clip, x, y, s, rgb, strength=0.9):
@@ -1256,7 +1272,10 @@ def _anger_view_data(view) -> dict:
     (finite, non-negative values; hot = value > 0.0; yMax fallback; ticks).
     """
     view = view if isinstance(view, dict) else {}
-    raw_rows = [r for r in (view.get("rows") or []) if isinstance(r, dict)]
+    raw_rows = view.get("chartRows")
+    if not isinstance(raw_rows, list):
+        raw_rows = view.get("rows") or []
+    raw_rows = [r for r in raw_rows if isinstance(r, dict)]
     rows = []
     for r in raw_rows:
         try:
@@ -1266,10 +1285,18 @@ def _anger_view_data(view) -> dict:
         if not math.isfinite(value):
             value = 0.0
         value = max(0.0, value)
-        rows.append({"tag": str(r.get("tag") or ""), "value": value})
+        tag = str(r.get("tag") or "")
+        rows.append({
+            "tag": tag,
+            "label": str(r.get("chartLabel") or tag),
+            "value": value,
+            "isOther": bool(r.get("isOther")) or tag == "__other__",
+        })
     n = len(rows)
     hot_idx = [i for i, r in enumerate(rows) if r["value"] > 0.0]
     calm_idx = [i for i, r in enumerate(rows) if r["value"] <= 0.0]
+    ruby_idx = [i for i in hot_idx if not rows[i]["isOther"]]
+    other_idx = [i for i, r in enumerate(rows) if r["isOther"]]
     hot = bool(hot_idx)
     all_calm = bool(n) and not hot
     mode = str(view.get("mode") or ("suppress" if all_calm else "actual"))
@@ -1294,6 +1321,7 @@ def _anger_view_data(view) -> dict:
         ticks = [0.0, y_max / 4, y_max / 2, y_max * 3 / 4, y_max]
     return {
         "rows": rows, "hot_idx": hot_idx, "calm_idx": calm_idx, "hot": hot,
+        "ruby_idx": ruby_idx, "other_idx": other_idx,
         "all_calm": all_calm, "mode": mode, "y_max": y_max, "ticks": ticks,
     }
 
@@ -1376,7 +1404,9 @@ def _anger_bar_entries(view, width, height, right_reserve=102) -> list[dict]:
     layout = _anger_layout(w, h, right_reserve, len(rows), data["y_max"], [r["value"] for r in rows])
     out = []
     for col, row in zip(layout["cols"], rows):
-        if col["rect"] is None:
+        # The neutral Other average is not a real country: never a clickable
+        # pacify pillar and never a hand-cursor target.
+        if col["rect"] is None or row.get("isOther"):
             continue
         out.append({
             "tag": row["tag"], "index": col["index"], "value": col["value"], "rect": col["rect"],
@@ -1444,6 +1474,8 @@ def render_anger_chart(view, width, height, theme=LIGHT, right_reserve=0, pixel_
     n = len(rows)
     hot_idx = data["hot_idx"]
     calm_idx = data["calm_idx"]
+    ruby_idx = data["ruby_idx"]
+    other_idx = data["other_idx"]
     hot = data["hot"]
     all_calm = data["all_calm"]
     mode = data["mode"]
@@ -1571,10 +1603,10 @@ def render_anger_chart(view, width, height, theme=LIGHT, right_reserve=0, pixel_
         subh += (ring_c1 - subh) * tick_a[..., None]
 
     # ambient coloured light (warm for embers, cool for jade beads)
-    if hot:
-        hot_cx = float(np.mean([cxs[i] for i in hot_idx]))
-        lead = max(hot_idx, key=lambda i: rows[i]["value"])
-        _blob(canvas, K, P, hot_cx, yb - plot_h * 0.26, slot * (len(hot_idx) * 0.5 + 1.7), plot_h * 0.44,
+    if ruby_idx:
+        hot_cx = float(np.mean([cxs[i] for i in ruby_idx]))
+        lead = max(ruby_idx, key=lambda i: rows[i]["value"])
+        _blob(canvas, K, P, hot_cx, yb - plot_h * 0.26, slot * (len(ruby_idx) * 0.5 + 1.7), plot_h * 0.44,
               _c("#FF8E70"), 0.21, decay=2.1)
         _blob(canvas, K, P, cxs[lead], hot_top(rows[lead]["value"]) + 10.0, plot_h * 0.30, plot_h * 0.29,
               _c("#FFAE68"), 0.30 if not all_calm else 0.0, decay=2.1)
@@ -1613,17 +1645,19 @@ def render_anger_chart(view, width, height, theme=LIGHT, right_reserve=0, pixel_
     else:
         fpx = fpy = None
 
-    if hot:
-        hot_cx = float(np.mean([cxs[i] for i in hot_idx]))
-        _blob(canvas, K, P, hot_cx, yb + 6.0, slot * (len(hot_idx) * 0.5 + 0.7), 13.0 * vs,
+    if ruby_idx:
+        hot_cx = float(np.mean([cxs[i] for i in ruby_idx]))
+        _blob(canvas, K, P, hot_cx, yb + 6.0, slot * (len(ruby_idx) * 0.5 + 0.7), 13.0 * vs,
               _c("#FFAD98"), 0.34, decay=1.9)
     if calm_idx:
         calm_cx = float(np.mean([cxs[i] for i in calm_idx]))
         _blob(canvas, K, P, calm_cx, yb + 6.0, slot * (len(calm_idx) * 0.5 + 0.7), 11.0 * vs,
               _c("#8DE8D7"), 0.34, decay=1.9)
     # per-column pools of light at the foot (under the reflections)
-    for i in hot_idx:
+    for i in ruby_idx:
         _blob(canvas, K, P, cxs[i] + 0.4, yb + 1.2, hw * 1.80, 3.4 * vs, _c("#FFB27A"), 0.52, decay=2.0)
+    for i in other_idx:
+        _blob(canvas, K, P, cxs[i], yb + 1.2, hw * 1.55, 2.9 * vs, _c("#A9BACD"), 0.34, decay=2.0)
     for i in calm_idx:
         _blob(canvas, K, P, cxs[i], yb + 1.3, hw * 0.92, 2.7 * vs, _c("#74E3D0"), 0.42, decay=2.0)
     if all_calm:
@@ -1720,7 +1754,10 @@ def render_anger_chart(view, width, height, theme=LIGHT, right_reserve=0, pixel_
                 tt_r = np.clip((rpy - (yb + 0.8)) / rh, 0.0, 1.0)
                 hp = np.exp(-((rpx - cx) / (hw * 0.50)) ** 2)
                 ra = ((1.0 - tt_r) ** 1.70) * 0.62 * hp
-                rgb_r = _c("#DA354C")[None, None, :] * (1.0 - tt_r[..., None]) + _c("#FF9466")[None, None, :] * tt_r[..., None]
+                if row.get("isOther"):
+                    rgb_r = _c("#8397AF")[None, None, :] * (1.0 - tt_r[..., None]) + _c("#C7D3E1")[None, None, :] * tt_r[..., None]
+                else:
+                    rgb_r = _c("#DA354C")[None, None, :] * (1.0 - tt_r[..., None]) + _c("#FF9466")[None, None, :] * tt_r[..., None]
                 ra = np.clip(ra * clip_r, 0.0, 1.0)
                 subr += (rgb_r - subr) * ra[..., None]
             else:
@@ -1728,10 +1765,11 @@ def render_anger_chart(view, width, height, theme=LIGHT, right_reserve=0, pixel_
                 t2 = np.clip((rpy - (yb + 1.0)) / (10.5 * vs), 0.0, 1.0)
                 hp = np.exp(-((rpx - cx) / (rj * 0.52)) ** 2)
                 ra = ((1.0 - t2) ** 1.8) * 0.43 * hp * clip_r
-                subr += (_c("#2BBFA9") - subr) * np.clip(ra, 0, 1)[..., None]
+                refl_col = _c("#9BAFC4") if row.get("isOther") else _c("#2BBFA9")
+                subr += (refl_col - subr) * np.clip(ra, 0, 1)[..., None]
 
     # ---------------- pass 1: emissive auras, contact pools
-    for i in hot_idx:
+    for i in ruby_idx:
         cx = cxs[i]
         value = rows[i]["value"]
         yt = hot_top(value)
@@ -1740,7 +1778,7 @@ def render_anger_chart(view, width, height, theme=LIGHT, right_reserve=0, pixel_
         _blob(canvas, K, P, cx, yt + cap_ry_of(hw) + bh * 0.26, hw * 2.5, bh * 0.38 + 10.0 * vs,
               _c("#FF7C66"), 0.19 * strength, decay=2.2)
     # crown halos on top of the air (drawn behind the pillars)
-    for i in hot_idx:
+    for i in ruby_idx:
         cx = cxs[i]
         value = rows[i]["value"]
         yt = hot_top(value)
@@ -1751,29 +1789,35 @@ def render_anger_chart(view, width, height, theme=LIGHT, right_reserve=0, pixel_
     # ---------------- pass 2: jewels
     for i, row in enumerate(rows):
         cx = cxs[i]
+        is_other = bool(row.get("isOther"))
         if row["value"] > 0:
             yt = hot_top(row["value"])
-            # contact shadow + ruby pool
-            _blob(canvas, K, P, cx + 0.7, yb + 2.0, hw * 1.22, 2.7 * vs, _c("#8A3350"), 0.24, decay=2.1)
-            _hot_pillar(canvas, K, P, cx, yb, yt, hw)
+            if is_other:
+                # Neutral slate pillar: the Other average is not an angry AI.
+                _blob(canvas, K, P, cx + 0.7, yb + 2.0, hw * 1.22, 2.7 * vs, _c("#66798F"), 0.22, decay=2.1)
+                _hot_pillar(canvas, K, P, cx, yb, yt, hw, neutral=True)
+            else:
+                # contact shadow + ruby pool
+                _blob(canvas, K, P, cx + 0.7, yb + 2.0, hw * 1.22, 2.7 * vs, _c("#8A3350"), 0.24, decay=2.1)
+                _hot_pillar(canvas, K, P, cx, yb, yt, hw)
         else:
             rj = _clamp_f(hw * 0.57 * (1.10 if all_calm else 1.0), 3.4, 6.3)
-            _jade_bead(canvas, K, P, cx, yb, rj, calm_gain=1.0 if all_calm else 0.9)
+            _jade_bead(canvas, K, P, cx, yb, rj, calm_gain=1.0 if all_calm else 0.9, neutral=is_other)
 
     # ---------------- pass 3: foreground sparkles
-    if hot:
-        lead = max(hot_idx, key=lambda i: rows[i]["value"])
+    if ruby_idx:
+        lead = max(ruby_idx, key=lambda i: rows[i]["value"])
         cx = cxs[lead]
         yt = hot_top(rows[lead]["value"])
         _star(canvas, K, P, cx + hw * 0.62, yt + 1.2, 4.8, _c("#FFF7E4"), 0.96)
         _star(canvas, K, P, cx - hw * 0.80, yt + 6.2 * vs, 2.6, _c("#FFFFFF"), 0.78)
-        if len(hot_idx) > 1:
-            sec = sorted(hot_idx, key=lambda i: -rows[i]["value"])[1]
+        if len(ruby_idx) > 1:
+            sec = sorted(ruby_idx, key=lambda i: -rows[i]["value"])[1]
             _star(canvas, K, P, cxs[sec] - hw * 0.55, hot_top(rows[sec]["value"]) + 1.8, 3.0, _c("#FFF4DC"), 0.85)
         # drifting embers
         rng2 = random.Random(4107)
         for _ in range(7):
-            ex = float(np.mean([cxs[i] for i in hot_idx])) + rng2.uniform(-plot_w * 0.38, plot_w * 0.38)
+            ex = float(np.mean([cxs[i] for i in ruby_idx])) + rng2.uniform(-plot_w * 0.38, plot_w * 0.38)
             ey = rng2.uniform(plot_top - 6.0 * vs, yb - plot_h * 0.42)
             er = rng2.uniform(0.6, 1.1)
             _blob(canvas, K, P, ex, ey, er, er, _c(rng2.choice(["#FFC27A", "#FFA07E", "#FFE0A6"])),
@@ -1824,31 +1868,80 @@ def render_anger_chart(view, width, height, theme=LIGHT, right_reserve=0, pixel_
 
     # ---- bar values and tags
     dense = _clamp_f(slot / 28.0, 0.70, 1.0) if n else 1.0
+    # The default 可包围 scope can now hold dozens of non-truce targeters
+    # (e.g. 43 rows on the 1465-11-1 save).  In that dense case horizontal tags
+    # and one 0-label per calm bead collide into unreadable ink; stack each tag
+    # vertically under its column, skip the redundant 0 labels, and stagger
+    # neighbouring hot value labels so they stay legible.
+    compact_labels = n > 16
     hot_val_font = _font("num_b", int(round(12.4 * vs * dense * K)))
+    if compact_labels:
+        hot_val_font = _font("num_b", max(1, int(round(12.4 * vs * dense * K * 0.88))))
     calm_val_font = _font("num_sb", int(round(10.8 * vs * dense * K)))
     tag_hot_font = _font("num_sb", int(round(10.8 * vs * dense * K)))
     tag_calm_font = _font("num", int(round(10.6 * vs * dense * K)))
+    # The neutral aggregate's label is Chinese ("其他"); the Latin/number tag
+    # fonts do not carry CJK glyphs, so use the same CJK face as the captions.
+    tag_other_font = _font("cn", int(round(10.0 * vs * dense * K)))
     hot_value_rgb = "#A0192C"
     calm_value_rgb = "#0A7B6D"
     tag_hot_rgb = th["text"]
     tag_calm_rgb = "#46636F"
     stroke_px = max(1, int(round(0.95 * K)))
+
+    def _stacked_tag(cx: float, tag: str, font, fill) -> None:
+        """Draw a compact tag rotated vertically under its column."""
+        text = str(tag)[:4]
+        if not text:
+            return
+        probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+        box = probe.textbbox((0, 0), text, font=font, anchor="lt")
+        pad = 1
+        tw = max(1, int(math.ceil(box[2] - box[0])))
+        th = max(1, int(math.ceil(box[3] - box[1])))
+        tile = Image.new("RGBA", (tw + 2 * pad, th + 2 * pad), (0, 0, 0, 0))
+        ImageDraw.Draw(tile).text((pad - box[0], pad - box[1]), text, font=font, fill=fill, anchor="lt")
+        tile = tile.rotate(90, expand=True, resample=Image.Resampling.BICUBIC)
+        px = int(round(S(cx) - tile.width / 2.0))
+        py = int(round(S(yb + 8.5 * vs)))
+        x0, y0 = max(0, px), max(0, py)
+        x1, y1 = min(layer.width, px + tile.width), min(layer.height, py + tile.height)
+        if x1 > x0 and y1 > y0:
+            layer.alpha_composite(tile.crop((x0 - px, y0 - py, x1 - px, y1 - py)), (x0, y0))
+
     for i, row in enumerate(rows):
         cx = cxs[i]
         value = row["value"]
+        is_other = bool(row.get("isOther"))
+        display_label = str(row.get("label") or row.get("tag") or "")
+        value_rgb = ("#52657C" if is_other else hot_value_rgb) if value > 0 else ("#60748A" if is_other else calm_value_rgb)
+        name_rgb = ("#3F5268" if is_other else tag_hot_rgb) if value > 0 else ("#4E6278" if is_other else tag_calm_rgb)
+        value_stroke = (247, 250, 253, 235) if is_other else ((255, 247, 238, 235) if value > 0 else (240, 255, 250, 230))
         if value > 0:
             yt = hot_top(value)
             label = _trim_num(value)
-            d.text((S(cx), S(yt - (7.2 + 3.2 * dense) * vs)), label, font=hot_val_font, fill=hot_value_rgb,
-                   anchor="mm", stroke_width=stroke_px, stroke_fill=(255, 247, 238, 235))
+            label_lift = ((hot_val_font.size / K) * 1.12) if (compact_labels and i % 2) else 0.0
+            d.text((S(cx), S(yt - (7.2 + 3.2 * dense) * vs - label_lift)), label, font=hot_val_font,
+                   fill=value_rgb,
+                   anchor="mm", stroke_width=stroke_px, stroke_fill=value_stroke)
             # tag pill-free crisp tag
-            d.text((S(cx), S(yb + 15.8 * vs)), row["tag"], font=tag_hot_font, fill=tag_hot_rgb, anchor="mm")
+            tag_font = tag_other_font if is_other else tag_hot_font
+            if compact_labels:
+                _stacked_tag(cx, display_label, tag_font, name_rgb)
+            else:
+                d.text((S(cx), S(yb + 15.8 * vs)), display_label, font=tag_font, fill=name_rgb, anchor="mm")
         else:
             rj = _clamp_f(hw * 0.57 * (1.10 if all_calm else 1.0), 3.4, 6.3)
             cy = yb - rj * 0.80
-            d.text((S(cx), S(cy - rj - 9.0 * dense * vs)), _trim_num(value), font=calm_val_font, fill=calm_value_rgb,
-                   anchor="mm", stroke_width=max(1, int(round(0.8 * K))), stroke_fill=(240, 255, 250, 230))
-            d.text((S(cx), S(yb + 15.8 * vs)), row["tag"], font=tag_calm_font, fill=tag_calm_rgb, anchor="mm")
+            if not compact_labels:
+                d.text((S(cx), S(cy - rj - 9.0 * dense * vs)), _trim_num(value), font=calm_val_font,
+                       fill=value_rgb,
+                       anchor="mm", stroke_width=max(1, int(round(0.8 * K))), stroke_fill=value_stroke)
+            tag_font = tag_other_font if is_other else tag_calm_font
+            if compact_labels:
+                _stacked_tag(cx, display_label, tag_font, name_rgb)
+            else:
+                d.text((S(cx), S(yb + 15.8 * vs)), display_label, font=tag_font, fill=name_rgb, anchor="mm")
 
     if not rows:
         if no_eligible:

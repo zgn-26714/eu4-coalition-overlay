@@ -47,10 +47,10 @@ WORLD_SCOPES = (WORLD_SCOPE_PLAYER, WORLD_SCOPE_GLOBAL)
 
 # Page 1/2 targeter universe.  ``all`` keeps the legacy full preference list
 # (every country whose preferred coalition target is the player); ``eligible``
-# is the product default selected explicitly by the card: only targeters that
-# are not under truce and either are formal coalition members or currently pass
-# every saved/runtime gate.  Pure model functions default to ``all`` so
-# existing callers and tests keep their historical behaviour.
+# is the product default selected explicitly by the card: every targeter that
+# is not under a truce with the player (gate G2-G5 outcomes do not hide rows).
+# Pure model functions default to ``all`` so existing callers and tests keep
+# their historical behaviour.
 TARGETER_SCOPE_ELIGIBLE = "eligible"
 TARGETER_SCOPE_ALL = "all"
 TARGETER_SCOPES = (TARGETER_SCOPE_ELIGIBLE, TARGETER_SCOPE_ALL)
@@ -349,16 +349,33 @@ def _advice_has_truce(tag: str, snapshot: dict[str, Any] | None) -> bool:
     return False
 
 
+def _targeter_has_truce(item: dict[str, Any], snapshot: dict[str, Any] | None) -> bool:
+    """Whether a targeter is under truce with the player.
+
+    The explicit ``gate.truce`` boolean is authoritative.  When it is absent or
+    null (older snapshots), ``advice.items`` with the same tag in group
+    ``nonmember_truce`` is the legacy fallback; otherwise the country counts as
+    not under truce.
+    """
+    gate = item.get("gate")
+    gate = gate if isinstance(gate, dict) else {}
+    truce = gate.get("truce")
+    if truce is True:
+        return True
+    if truce is None and _advice_has_truce(str(item.get("tag") or ""), snapshot):
+        return True
+    return False
+
+
 def is_eligible_targeter(item: Any, snapshot: dict[str, Any] | None = None) -> bool:
-    """Whether a targeter currently prefers us AND can actually coalition us.
+    """Whether a targeter is shown in the default ``可包围`` scope.
 
-    ``intention.targeters`` already guarantees G1 (preferred target == player).
-    Eligibility then requires:
-
-    * no truce with the player (``gate.truce is True`` excludes always);
-    * ``isMember is True`` (already in the coalition, even when G4/G5 are false
-      or unknown) OR all of ``g2``/``g3``/``g4``/``g5`` being literally
-      ``True``.  Missing/None/unknown gate values are conservatively excluded.
+    ``intention.targeters`` already guarantees G1 (preferred target == player)
+    and excludes the human player, its subjects and invalid tags.  The default
+    scope now hides only targeters under truce with the player; gate outcomes
+    (G2-G5) never hide a row.  In particular formal members and non-members that
+    fail G2 and/or G4 (for example only because of the strength threshold)
+    stay visible.  ``all`` keeps even the truce targeters.
 
     When the explicit ``gate.truce`` field is absent/None (older snapshots),
     ``advice.items`` with the same tag in group ``nonmember_truce`` is used as
@@ -366,16 +383,7 @@ def is_eligible_targeter(item: Any, snapshot: dict[str, Any] | None = None) -> b
     """
     if not isinstance(item, dict):
         return False
-    gate = item.get("gate")
-    gate = gate if isinstance(gate, dict) else {}
-    truce = gate.get("truce")
-    if truce is True:
-        return False
-    if truce is None and _advice_has_truce(str(item.get("tag") or ""), snapshot):
-        return False
-    if item.get("isMember") is True:
-        return True
-    return all(gate.get(key) is True for key in ("g2", "g3", "g4", "g5"))
+    return not _targeter_has_truce(item, snapshot)
 
 
 def _eligible_targeters(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1159,6 +1167,75 @@ def army_clear_plan(
     }
 
 
+def _page2_chart_rows(
+    rows: list[dict[str, Any]],
+    power: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Page-2 display rows: same top-10 as page 1, remainder as one Other row.
+
+    The first page single-lists the ten strongest scoped targeters (strength
+    value from ``cacheByTag`` descending when values exist, otherwise the
+    stable targeter order) and folds every remaining country into a neutral
+    ``__other__`` row.  Page 2 now mirrors that visibility: its chart receives
+    those same ten single-country rows plus one ``__other__`` row carrying the
+    arithmetic mean of the remaining countries' displayed anger values.
+    The full per-country ``rows`` stay in the view for totals, plans, the
+    slider, pacify membership and diagnostics; only this chart projection is
+    grouped.  With ten countries or fewer nothing is folded (no Other row).
+    """
+    top_count = STRENGTH_MAX_SLICES - 1
+    if len(rows) <= top_count:
+        return list(rows)
+    values_by_tag = {
+        str(row.get("tag") or ""): _strength_value(power, str(row.get("tag") or ""))
+        for row in rows
+    }
+    has_values = any(value is not None for value in values_by_tag.values())
+    if has_values:
+        ordered = sorted(
+            rows,
+            key=lambda row: (
+                -(values_by_tag.get(str(row.get("tag") or "")) if values_by_tag.get(str(row.get("tag") or "")) is not None else -1),
+                int(row.get("order") or 0),
+            ),
+        )
+    else:
+        ordered = list(rows)
+    head = [dict(row) for row in ordered[:top_count]]
+    tail = ordered[top_count:]
+    # Keep page 2's existing anger-descending order among the ten visible
+    # countries; the neutral Other column always sits at the far right.
+    head.sort(key=lambda row: (-(row["out1"] if row.get("out1") is not None else -1), int(row.get("order") or 0)))
+    member_values = [float(row.get("value") or 0) for row in tail]
+    mean_value = sum(member_values) / float(len(member_values))
+    # Anger values are integers per country; the aggregate shows the mean to
+    # one decimal place (trailing .0 is trimmed by the chart's number label).
+    average_value = float(math.floor(mean_value * 10.0 + 0.5) / 10.0)
+    member_count = len(tail)
+    other_label = f"其他 {member_count} 国"
+    other = {
+        "order": len(rows),
+        "tag": "__other__",
+        "name": other_label,
+        "label": other_label,
+        "chartLabel": f"其他 {member_count}",
+        "out1": None,
+        "rawAfter": None,
+        "value": average_value,
+        "meanValue": mean_value,
+        "angry": average_value > 0.0,
+        "calm": average_value <= 0.0,
+        "missing": False,
+        "pacified": False,
+        "isOther": True,
+        "memberCount": member_count,
+        "members": tuple(str(row.get("tag") or "") for row in tail),
+        "memberValues": tuple(float(row.get("value") or 0) for row in tail),
+        "memberAngryCount": sum(1 for row in tail if row.get("angry")),
+    }
+    return head + [other]
+
+
 def anger_view(
     snapshot: dict[str, Any],
     custom_counts: dict[str, Any] | None = None,
@@ -1677,7 +1754,8 @@ def anger_view(
             }
         )
     rows.sort(key=lambda row: (-(row["out1"] if row["out1"] is not None else -1), row["order"]))
-    peak = max([0] + [row["value"] for row in rows])
+    chart_rows = _page2_chart_rows(rows, power)
+    peak = max([0] + [row["value"] for row in chart_rows])
     y_max = max(200, int(math.ceil(peak / 100.0) * 100))
     y_ticks = [0, y_max // 4, y_max // 2, (y_max * 3) // 4, y_max]
     angry_count = sum(1 for row in rows if row["angry"])
@@ -1841,6 +1919,9 @@ def anger_view(
         "threshold": ANGER_THRESHOLD,
         "angerDefinition": "max(0, out1 - 750)",
         "rows": rows,
+        # Page-2 chart projection: same top 10 as page 1 + one neutral Other
+        # row (arithmetic mean of the remaining countries' anger values).
+        "chartRows": chart_rows,
         "counts": counts,
         "customActive": custom_active,
         "deltaS": delta_s,
@@ -1978,45 +2059,50 @@ def guide_view(snapshot: dict[str, Any]) -> dict[str, Any]:
         "cards": [
             {
                 "key": "strength",
-                "title": "兵力值是什么",
+                "tag": "综合国力",
+                "numeral": "I",
+                "formula": "S(X)",
+                "title": "兵力值",
                 "tone": "accent",
                 "body": (
-                    "游戏运行时给每个国家算出的综合实力 S(X)，不是单纯的部队人数。\n\n"
-                    "本工具用它比较潜在包围网国家的实力占比，也用来画世界兵力排行。"
+                    "游戏运行时给每个国家算出的综合实力 S(X)，不是单纯的部队人数。靠这个判断国家军事实力够不够强。"
+                    "暴兵、升军科、换兵种等都会让你更强大！但是海军不会"
                 ),
             },
             {
                 "key": "anger",
+                "tag": "愤怒门槛",
+                "numeral": "II",
+                "formula": "Nu",
                 "title": "愤怒值是什么",
                 "tone": "warn",
                 "body": (
-                    "程序把 AI 在实力门槛上的 out1 超过 750 的部分当作愤怒值：愤怒值 = max(0, out1 − 750)。\n\n"
-                    "out1 正好 750 时愤怒值为 0（不愤怒）；例如 out1 942 显示 192，862 显示 112。\n\n"
-                    "它不是好感，也不是侵略扩张（AE）。"
+                    "AI会把可能进网的AI与你及盟友以及各自非特殊附庸的兵力值进行换算，"
+                    "愤怒值大于0代表可能进网，盟友兵力值统计时折半"
                 ),
             },
         ],
         "cute_line": "只要你足够强大，AI就不会愤怒喵~",
+        "factors_title": "按钮解释",
         "factors": [
             {
-                "label": "兵力值受什么影响",
-                "text": "军事科技、士气、纪律、兵种与战术、理念、部队规模与当前状态等都会让它变化。",
+                "label": "兵力圆环下的切换全部",
+                "text": "额外统计停战中的国家",
             },
             {
-                "label": "愤怒值受什么影响",
-                "text": "对方兵力越强，out1 越高，超过 750 的部分也越多；你的兵力、军科与合格属国越强，out1 越低、愤怒值越少。out1 达到 750 时愤怒值为 0，只有超过 750 才愤怒。",
+                "label": "愤怒值中的外交安抚",
+                "text": "模拟通过拉关系或打入停战让AI无法加网，可能引起其他AI愤怒值同步下降",
             },
             {
-                "label": "裁军、增兵与安抚试算",
-                "text": "第二页滑块中点＝当前实际：向上拖是裁军试算，移出玩家兵力使所有 AI 的 out1 升高；向下拖是增兵清零试算，按每团边际增益加入兵力使愤怒逐步下降，到底刚好全部归零。滑块、自定义增兵与外交安抚只做演示、不会改动游戏。骑兵受比例约束，炮兵在低军科时边际增益为 0，无法靠炮兵平息，所需团数显示 ∞。",
-            },
-            {
-                "label": "雪崩连锁（外交安抚试算）",
-                "text": "纯爆兵（自定义增兵或滑块下滑的增兵清零）与裁军滑块上滑只按同一玩家兵力变化同时重算各 AI，不会在某个 AI 愤怒清零后连带清零其他 AI。第二页右上角「外交安抚」提供近似推演：点红色柱会假设该 AI 及其合格属国不再计入其他 AI 的 N，按同一 out1 公式逐轮连锁直至稳定或 32 轮；还可叠加自定义增兵。这是试算，不是游戏真实外交、AE 或停战结果，不会改动游戏。",
+                "label": "愤怒值滑块",
+                "text": (
+                    "移动滑块降低或提升愤怒值，右侧显示此动作相当于增加或提升多少步兵/骑兵/炮兵；"
+                    "下方可输入自定义要增加兵力，回车后计算更新愤怒值"
+                ),
             },
         ],
         "link": {"label": "详细说明", "note": "暂未接入", "url": None},
-        "source_line": "兵力值与愤怒值都来自游戏运行时；游戏没开时对应页面会显示待确认，不会编造数值。“外交安抚”只是近似推演，不会改动游戏或替代实际外交。",
+        "source_line": "兵力值与愤怒值都来自游戏运行时；游戏没开时对应页面会显示待确认，",
     }
 
 

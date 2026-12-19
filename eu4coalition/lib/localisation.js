@@ -16,15 +16,9 @@
  */
 
 import { readFile, readdir } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import path from 'node:path'
 
-export const PARADOX_USER_SUBDIR = ['Documents', 'Paradox Interactive', 'Europa Universalis IV']
-
-/** Default EU4 user directory (save games, mod descriptors, dlc_load.json). */
-export function defaultUserDirectory() {
-  return path.join(homedir(), ...PARADOX_USER_SUBDIR)
-}
+import { discoverUserDirectories } from './path-discovery.js'
 
 const TAG_RE = /^[A-Z0-9]{3}$/
 const CJK_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u
@@ -249,7 +243,7 @@ async function readBaseCountryNameKeys(gameDir) {
 }
 
 // ---------------------------------------------------------------------------
-// Enabled mods (Documents/.../dlc_load.json + mod/*.mod descriptors)
+// Enabled mods (auto-discovered user dir: dlc_load.json + mod/*.mod descriptors)
 // ---------------------------------------------------------------------------
 
 function parseModDescriptor(text) {
@@ -364,8 +358,21 @@ async function readModChineseNames(mod, allowedKeys) {
  * enabled, missing, unreadable, or yields no Chinese strings.
  */
 export async function loadChineseCountryNames(gameDir, options = {}) {
-  const userDir = options.userDir ?? process.env.EU4_USER_DIR ?? defaultUserDirectory()
-  const mods = options.mods ?? await readEnabledMods(userDir)
+  let mods = options.mods
+  if (!mods) {
+    mods = []
+    const userDirs = await discoverUserDirectories({
+      userDir: options.userDir ?? null,
+      logger: options.logger ?? null,
+    })
+    for (const userDir of userDirs) {
+      const enabled = await readEnabledMods(userDir)
+      if (enabled.length > 0) {
+        mods = enabled
+        break
+      }
+    }
+  }
   if (!mods || mods.length === 0) return {}
   const [knownTags, baseNameKeys] = await Promise.all([
     readKnownCountryTags(gameDir, mods),

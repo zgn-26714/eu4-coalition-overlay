@@ -44,6 +44,23 @@ function nonNegativeInt(value, fallback) {
   return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback
 }
 
+// Normalized save identity used by the failure backoff.  A missing path or
+// mtime/size stays null so resolve/stat errors can be recorded as candidates
+// too, without ever borrowing the last committed snapshot's identity.
+function saveCandidate(value) {
+  return {
+    savePath: typeof value?.savePath === 'string' ? value.savePath : null,
+    mtimeMs: Number.isFinite(value?.mtimeMs) ? value.mtimeMs : null,
+    size: Number.isFinite(value?.size) ? value.size : null,
+  }
+}
+
+function sameSaveCandidate(left, right) {
+  return left.savePath === right.savePath
+    && left.mtimeMs === right.mtimeMs
+    && left.size === right.size
+}
+
 function publicRuntime(runtime) {
   return {
     available: true,
@@ -169,7 +186,16 @@ export class CoalitionEngine {
     this.runtimeFixture = options.runtimeFixture ?? null
     this.runtimeMs = nonNegativeInt(options.runtimeMs, 5000)
     this.pollMs = nonNegativeInt(options.pollMs, 1000)
+    // Failure retry pacing (internal/test options; no CLI flags exist for
+    // these).  The n-th consecutive failure waits base * 2^(n-1), capped at
+    // max; both are evaluated against this.now().
+    this.saveBackoffBaseMs = nonNegativeInt(options.saveBackoffBaseMs, 1000)
+    this.saveBackoffMaxMs = nonNegativeInt(options.saveBackoffMaxMs, 30000)
+    this.runtimeBackoffBaseMs = nonNegativeInt(options.runtimeBackoffBaseMs, 5000)
+    this.runtimeBackoffMaxMs = nonNegativeInt(options.runtimeBackoffMaxMs, 30000)
     this.log = options.log ?? (() => {})
+    this.errorLog = options.errorLog ?? this.log
+    this.runtimeLog = options.runtimeLog ?? this.log
     this.now = options.now ?? (() => Date.now())
     this.deps = {
       resolveSavePath: options.resolveSavePath ?? resolveSavePath,
@@ -212,6 +238,12 @@ export class CoalitionEngine {
     this.#polling = false
     this.#loggedStale = null
     this.#loggedRuntimeAvailable = null
+    this.#loggedRuntimeKey = null
+    this.#loggedRuntimeWarnings = null
+    this.#pendingSave = false
+    this.#saveFailure = null
+    this.#runtimeFailures = 0
+    this.#runtimeNextAllowedAt = 0
   }
 
   #tail
@@ -223,19 +255,46 @@ export class CoalitionEngine {
   #polling
   #loggedStale
   #loggedRuntimeAvailable
+  #loggedRuntimeKey
+  #loggedRuntimeWarnings
+  #pendingSave
+  #saveFailure
+  #runtimeFailures
+  #runtimeNextAllowedAt
 
   /** True when runtime capture is enabled at all (--no-runtime / --runtime-ms 0 disable it). */
   get runtimeEnabled() {
     return this.runtimeMs > 0 && (typeof this.getRuntime === 'function' || this.runtimeFixture !== null)
   }
 
+  // Read-only diagnostics (also meaningful with an injected fake `now`).
+  get saveFailureCount() {
+    return this.#saveFailure?.count ?? 0
+  }
+
+  get saveNextAllowedAt() {
+    return this.#saveFailure?.nextAllowedAt ?? 0
+  }
+
+  get runtimeFailureCount() {
+    return this.#runtimeFailures
+  }
+
+  get runtimeNextAllowedAt() {
+    return this.#runtimeNextAllowedAt
+  }
+
+  get savePending() {
+    return this.#pendingSave
+  }
+
   hasSnapshot() {
     return Boolean(this.lastGood)
   }
 
-  /** No queued/running work, stat check or rakaly decode in flight. */
+  /** No queued/running work, stat check, pending save or rakaly decode in flight. */
   isIdle() {
-    return this.queueDepth === 0 && !this.refreshing && !this.#polling
+    return this.queueDepth === 0 && !this.refreshing && !this.#polling && !this.#pendingSave
   }
 
   /** Serialize a unit of work behind everything already queued. */
@@ -246,17 +305,89 @@ export class CoalitionEngine {
         return await fn()
       } finally {
         this.queueDepth -= 1
+        // Once the exclusive queue is truly free, re-stat a pending save
+        // change before the next periodic runtime capture gets a chance to
+        // occupy the queue again.  The check itself is not enqueued.
+        if (this.queueDepth === 0) this.#maybeProcessPendingSave()
       }
     })
     this.#tail = run.then(() => undefined, () => undefined)
     return run
   }
 
+  #backoffDelay(failures, baseMs, maxMs) {
+    const exponent = Math.min(60, Math.max(0, failures - 1))
+    return Math.min(maxMs, baseMs * (2 ** exponent))
+  }
+
+  #saveRetryCooling(candidate) {
+    const failure = this.#saveFailure
+    if (!failure || !sameSaveCandidate(failure, candidate)) return false
+    return this.now() < failure.nextAllowedAt
+  }
+
+  #recordSaveFailure(candidate, reset = false) {
+    const normalized = saveCandidate(candidate)
+    const previous = this.#saveFailure
+    // A manual force attempt starts a fresh failure chain when it fails (the
+    // approved OPT-07 contract: mtime/size/path change, manual force=1 or
+    // success all reset the consecutive-failure backoff).  Ordinary automatic
+    // attempts keep escalating for the same candidate.
+    const count = reset || !previous || !sameSaveCandidate(previous, normalized)
+      ? 1
+      : previous.count + 1
+    this.#saveFailure = {
+      ...normalized,
+      count,
+      nextAllowedAt: this.now() + this.#backoffDelay(count, this.saveBackoffBaseMs, this.saveBackoffMaxMs),
+    }
+  }
+
+  #recordRuntimeOutcome(status) {
+    if (status === 'captured' || status === 'not-running') {
+      this.#runtimeFailures = 0
+      this.#runtimeNextAllowedAt = 0
+    } else if (status === 'failed') {
+      this.#runtimeFailures += 1
+      this.#runtimeNextAllowedAt = this.now()
+        + this.#backoffDelay(this.#runtimeFailures, this.runtimeBackoffBaseMs, this.runtimeBackoffMaxMs)
+    }
+    // 'disabled' leaves any prior bookkeeping untouched.
+  }
+
+  #runtimeRetryCooling() {
+    return this.#runtimeFailures > 0 && this.now() < this.#runtimeNextAllowedAt
+  }
+
+  #startPollCheck() {
+    if (!this.#started || this.#stopped || this.#polling) return
+    this.#polling = true
+    this.#pollCheck()
+      .catch((error) => { this.lastError = error })
+      .finally(() => {
+        this.#polling = false
+        this.#maybeProcessPendingSave()
+      })
+  }
+
+  #maybeProcessPendingSave() {
+    if (!this.#pendingSave || !this.#started || this.#stopped) return
+    if (this.queueDepth > 0 || this.#polling) return
+    // The initial refresh's settling callback calls this again once the very
+    // first attempt/result is known.
+    if (!this.lastGood && !this.initialSettled) return
+    this.#startPollCheck()
+  }
+
   // Runtime ticks are cheap to skip; they only run when the exclusive queue
-  // is free.  A tick that arrives during a decode/capture is simply dropped:
-  // the next interval tries again.
+  // is free and no save refresh is pending (the pending save check has
+  // priority).  A tick that arrives during a decode/capture is dropped and
+  // the next interval tries again.  Failed attempts wait for their bounded
+  // backoff instead of retrying on every tick.
   #onRuntimeTimer() {
     if (!this.#started || this.#stopped || this.queueDepth > 0) return
+    if (this.#pendingSave) return
+    if (this.#runtimeRetryCooling()) return
     this.#enqueue(() => this.#refreshRuntime()).catch((error) => {
       // Non-forced work never throws when a last-good snapshot exists; when
       // none exists the error stays in lastError for the next 503 response.
@@ -264,15 +395,12 @@ export class CoalitionEngine {
     })
   }
 
-  // The save stat check is a few milliseconds of filesystem work and is NOT
-  // part of the exclusive queue; otherwise a fast poll interval would
-  // starve the runtime refresh timer.  Only an actual decode is queued.
+  // The save stat check is filesystem work and is NOT part of the exclusive
+  // queue, so it keeps observing saves while a long runtime capture, decode
+  // or force refresh holds the queue.  Only an actual decode is queued; while
+  // the queue is busy a changed save only sets the single pending marker.
   #onPollTimer() {
-    if (!this.#started || this.#stopped || this.queueDepth > 0 || this.#polling) return
-    this.#polling = true
-    this.#pollCheck()
-      .catch((error) => { this.lastError = error })
-      .finally(() => { this.#polling = false })
+    this.#startPollCheck()
   }
 
   start() {
@@ -287,6 +415,7 @@ export class CoalitionEngine {
       })
       .finally(() => {
         this.initialSettled = true
+        this.#maybeProcessPendingSave()
       })
     if (this.pollMs > 0) {
       this.#pollTimer = setInterval(() => this.#onPollTimer(), this.pollMs)
@@ -299,6 +428,7 @@ export class CoalitionEngine {
 
   stop() {
     this.#stopped = true
+    this.#pendingSave = false
     if (this.#pollTimer) clearInterval(this.#pollTimer)
     if (this.#runtimeTimer) clearInterval(this.#runtimeTimer)
     this.#pollTimer = null
@@ -316,7 +446,7 @@ export class CoalitionEngine {
   async getSnapshot(force = false) {
     if (force) {
       try {
-        await this.#enqueue(() => this.#refreshSave())
+        await this.#enqueue(() => this.#refreshSave(true))
       } catch (error) {
         this.lastError = error
       }
@@ -357,15 +487,19 @@ export class CoalitionEngine {
     }
     if (this.#loggedStale !== message) {
       this.#loggedStale = message
-      this.log(`save refresh failed (keeping last good snapshot): ${message}`)
+      this.errorLog(`save refresh failed (keeping last good snapshot): ${message}`)
     }
   }
 
   #logRuntime(available, error) {
     const state = available ? 'available' : 'unavailable'
-    if (this.#loggedRuntimeAvailable === state) return
+    const detail = error ? String(error) : ''
+    const key = `${state}\u0000${detail}`
+    if (this.#loggedRuntimeKey === key) return
+    this.#loggedRuntimeKey = key
     this.#loggedRuntimeAvailable = state
-    this.log(available ? 'runtime capture available' : `runtime capture unavailable${error ? `: ${error}` : ''} (save-only analysis)`)
+    if (!available) this.#loggedRuntimeWarnings = null
+    this.runtimeLog(available ? 'runtime capture available' : `runtime capture unavailable${detail ? `: ${detail}` : ''} (save-only analysis)`)
   }
 
   async #pollCheck() {
@@ -377,17 +511,41 @@ export class CoalitionEngine {
       info = await this.deps.stat(savePath)
     } catch (error) {
       // Save vanished / directory unreadable.  Never overwrite a good
-      // snapshot; remember why it is stale and retry on the next tick.
-      if (this.queueDepth === 0) this.#markStale(error)
+      // snapshot; remember why it is stale and retry on the next tick.  While
+      // queued work is still in flight leave stale/refreshError untouched (the
+      // same rule as before), and keep any pending marker for the drain check.
+      if (this.#stopped) return
+      if (this.queueDepth === 0) {
+        this.#pendingSave = false
+        this.#markStale(error)
+      }
       return
     }
-    // A decode/runtime refresh started while we were stat-ing (or the engine
-    // was stopped): leave the decision to the next poll tick so two decodes
-    // never pile up and nothing new starts after stop().
-    if (this.queueDepth > 0 || this.#stopped) return
+    // Nothing new starts after stop(), even if the stat resolved after stop().
+    if (this.#stopped) return
+    const candidate = saveCandidate({ savePath, mtimeMs: info.mtimeMs, size: info.size })
     const unchanged = Boolean(this.lastGood) && Boolean(this.projection)
-      && savePath === this.savePath && info.mtimeMs === this.mtimeMs && info.size === this.size
-    if (unchanged) return
+      && candidate.savePath === this.savePath && candidate.mtimeMs === this.mtimeMs && candidate.size === this.size
+    if (unchanged) {
+      // A queued refresh may have just committed exactly what this stat saw.
+      // Drop the pending marker without decoding the same identity again.
+      this.#pendingSave = false
+      return
+    }
+    // Busy queue (long runtime capture / decode / force) or the initial read
+    // still settling: remember one pending check.  The drain hook re-stats
+    // after the current work finishes and only then decides whether to queue.
+    if (this.queueDepth > 0 || (!this.lastGood && !this.initialSettled)) {
+      this.#pendingSave = true
+      return
+    }
+    // The same failed candidate is still in its retry cooldown: poll keeps
+    // stat-ing every tick but must not queue another decode yet.
+    if (this.#saveRetryCooling(candidate)) {
+      this.#pendingSave = false
+      return
+    }
+    this.#pendingSave = false
     this.#enqueue(() => this.#refreshSave()).catch((error) => { this.lastError = error })
   }
 
@@ -397,12 +555,18 @@ export class CoalitionEngine {
    * good snapshot and marks it stale on failure; throws only when there has
    * never been a good snapshot.
    */
-  async #refreshSave() {
+  async #refreshSave(force = false) {
     const started = this.now()
+    // Candidate identity for the failure backoff, filled in as far as this
+    // attempt gets.  It is deliberately separate from the committed snapshot
+    // (lastGood/savePath/mtimeMs/size) and never derived from lastGood.
+    let failureCandidate = null
     try {
       const config = this.getConfig() ?? {}
       const savePath = await this.deps.resolveSavePath(config)
+      failureCandidate = { savePath, mtimeMs: null, size: null }
       const before = await this.deps.stat(savePath)
+      failureCandidate = { savePath, mtimeMs: before.mtimeMs, size: before.size }
       const gameDir = await this.deps.resolveGameDir(config)
 
       let decoded
@@ -419,6 +583,9 @@ export class CoalitionEngine {
 
       const after = await this.deps.stat(savePath)
       if (after.mtimeMs !== before.mtimeMs || after.size !== before.size) {
+        // A save write was in flight.  The after-stat identity is what the
+        // next poll will observe, so the failure belongs to that candidate.
+        failureCandidate = { savePath, mtimeMs: after.mtimeMs, size: after.size }
         throw new Error('存档正在写入，请稍后重试')
       }
 
@@ -428,9 +595,10 @@ export class CoalitionEngine {
       const decodeMs = this.now() - started
 
       const attempt = await this.#acquireRuntime(projection)
-      this.lastRuntimeError = attempt.error
+      this.#recordRuntimeOutcome(attempt.status)
+      if (attempt.status !== 'disabled') this.lastRuntimeError = attempt.error
 
-      const snapshot = this.#buildSnapshot(projection, names ?? {}, attempt.runtime)
+      const snapshot = this.#buildSnapshot(projection, names ?? {}, attempt.runtime, attempt.error)
       snapshot.source = {
         saveFile: path.basename(savePath),
         savePath,
@@ -451,18 +619,21 @@ export class CoalitionEngine {
       this.lastError = null
       this.saveStaleError = null
       this.#loggedStale = null
+      this.#saveFailure = null
       this.decodeCount += 1
-      this.#logRuntime(Boolean(attempt.runtime), attempt.error)
+      if (attempt.status !== 'disabled') this.#logRuntime(Boolean(attempt.runtime), attempt.error)
       this.log(`snapshot ready: date=${snapshot.game?.date ?? '?'} player=${snapshot.player?.tag ?? '?'} preferred=${snapshot.intention?.preferredCount ?? '?'} members=${snapshot.intention?.memberCount ?? '?'} runtime=${attempt.runtime ? 'available' : 'unavailable'} decodeMs=${decodeMs}`)
       return snapshot
     } catch (error) {
       this.refreshing = false
+      this.#recordSaveFailure(failureCandidate, force)
       if (this.lastGood) {
         this.#markStale(error)
         return this.lastGood
       }
       this.lastError = error
       this.saveStaleError = error
+      this.errorLog(`initial save load failed: ${errorMessage(error)}`)
       throw error
     }
   }
@@ -476,14 +647,15 @@ export class CoalitionEngine {
     if (!this.projection || !this.lastGood) return
     const wasAvailable = this.lastGood.runtime?.available === true
     const attempt = await this.#acquireRuntime(this.projection)
-    this.lastRuntimeError = attempt.error
+    this.#recordRuntimeOutcome(attempt.status)
+    if (attempt.status !== 'disabled') this.lastRuntimeError = attempt.error
     if (attempt.status !== 'captured' && !wasAvailable) {
       // Save-only snapshot stays save-only; nothing visible changed.
       if (attempt.status === 'failed') this.#logRuntime(false, attempt.error)
       return
     }
 
-    const snapshot = this.#buildSnapshot(this.projection, this.names ?? {}, attempt.runtime)
+    const snapshot = this.#buildSnapshot(this.projection, this.names ?? {}, attempt.runtime, attempt.error)
     const source = {
       saveFile: path.basename(this.savePath),
       savePath: this.savePath,
@@ -533,16 +705,30 @@ export class CoalitionEngine {
       const reason = runtime && typeof runtime.error === 'string' ? runtime.error : 'runtime bridge unavailable'
       return { runtime: null, error: reason, status: 'failed' }
     }
+    const warnings = Array.isArray(runtime.warnings)
+      ? runtime.warnings.map((warning) => String(warning)).filter(Boolean)
+      : []
+    if (warnings.length > 0) {
+      const warningKey = warnings.join('\u0000')
+      if (this.#loggedRuntimeWarnings !== warningKey) {
+        this.#loggedRuntimeWarnings = warningKey
+        this.runtimeLog(`runtime bridge warnings: ${warnings.join(' | ')}`)
+      }
+    } else {
+      this.#loggedRuntimeWarnings = null
+    }
     this.runtimeCaptureCount += 1
     return { runtime, error: null, status: 'captured' }
   }
 
-  #buildSnapshot(projection, names, runtime) {
+  #buildSnapshot(projection, names, runtime, runtimeError = null) {
     const snapshot = analyzeDecodedSave(projection, {
       names,
       ...(runtime ? { runtime } : {}),
     })
-    snapshot.runtime = runtime ? publicRuntime(runtime) : { ...RUNTIME_UNAVAILABLE }
+    snapshot.runtime = runtime
+      ? publicRuntime(runtime)
+      : { ...RUNTIME_UNAVAILABLE, ...(runtimeError ? { detail: String(runtimeError) } : {}) }
     // Presentation-only metadata for the overlay's four pages.  Computed from
     // the projection + names + runtime already in hand; no extra decoding and
     // no effect on the analysis fields above.

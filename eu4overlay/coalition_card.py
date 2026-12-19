@@ -11,11 +11,16 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
+import queue
+import threading
 import time
+from collections.abc import Mapping
 from ctypes import wintypes
 
 from . import charts
 from . import coalition_model as cm
+from . import anger_preheat
 from . import ring3d
 from . import strength_flags
 from . import unit_models
@@ -72,6 +77,12 @@ ANGER_UNIT_MAX_H = 84
 # Page-1 left column: ring 290 + legend 16 + hint ~20 + the shared page-1/2
 # targeter-scope toggle (~20).  Both the 8-row and the 11-row layouts use it.
 STRENGTH_SIDE_H = 346
+# OPT-13: only large expanded "Other" member lists are built in chunks; small
+# fixtures (<= threshold rows) keep the exact original synchronous loop.
+OTHER_LIST_CHUNK_FIRST_ROWS = 20
+OTHER_LIST_CHUNK_BATCH_ROWS = 10
+OTHER_LIST_CHUNK_DELAY_MS = 2
+OTHER_LIST_CHUNK_SYNC_THRESHOLD = 40
 # Shared page-1/2 targeter-scope toggle copy.  The product default is
 # "eligible" (only targeters that prefer us AND can currently coalition us);
 # "all" restores the original full targeter list.  When all is active the
@@ -120,6 +131,45 @@ def _round_rect_points(x1: float, y1: float, x2: float, y2: float, radius: float
     ]
 
 
+def _canonical_key(value, _depth: int = 0):
+    """Deterministic, type-tagged hashable form of a derived view/state value.
+
+    Used for the per-page body signatures (OPT-06).  It walks the actual
+    derived view so every field that controls pixels/copy takes part in the
+    key; mapping insertion order, sets and equal-content copies never change
+    the result, while bool/int, NaN/Inf and changed field values always do.
+    """
+    if value is None:
+        return ("none",)
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, int):
+        return ("int", value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return ("float", "nan")
+        if math.isinf(value):
+            return ("float", "inf" if value > 0 else "-inf")
+        return ("float", value)
+    if isinstance(value, str):
+        return ("str", value)
+    if isinstance(value, (bytes, bytearray)):
+        return ("bytes", bytes(value))
+    if _depth >= 10:
+        return ("repr", type(value).__name__, repr(value))
+    if isinstance(value, Mapping):
+        items = [(_canonical_key(k, _depth + 1), _canonical_key(v, _depth + 1)) for k, v in value.items()]
+        items.sort(key=repr)
+        return ("map", tuple(items))
+    if isinstance(value, (list, tuple)):
+        return ("seq", tuple(_canonical_key(item, _depth + 1) for item in value))
+    if isinstance(value, (set, frozenset)):
+        items = [_canonical_key(item, _depth + 1) for item in value]
+        items.sort(key=repr)
+        return ("set", tuple(items))
+    return ("repr", type(value).__name__, repr(value))
+
+
 class CoalitionCard:
     def __init__(self, root, args, poller, log, cascade_hook=None) -> None:
         import tkinter as tk
@@ -166,10 +216,43 @@ class CoalitionCard:
         # its scrollable list of hidden countries.  Survives snapshot redraws
         # while staying on page 1; switching page collapses it again.
         self._other_expanded = False
+        # Legacy compatibility/diagnostic key only (see _state_key); tick()/
+        # show() never invalidate on it.  The authoritative rendered state is
+        # _rendered_ok/_rendered_page/_rendered_body_key/_rendered_chrome_key.
         self._render_key: object = object()
+        # OPT-04/06 rendered-state record: only a completed _finish_render
+        # (or a completed dynamic chart refresh) may advance these; failed
+        # renders leave _rendered_ok False so the next tick/show retries.
+        self._rendered_ok = False
+        self._rendered_page: str | None = None
+        self._rendered_body_key: object = None
+        self._rendered_chrome_key: object = None
+        self._built_body_key: object = None
+        # OPT-06/K2 single-entry body-key cache: reuse the last raw page key
+        # while the exact same published model object, page, error and local
+        # state fingerprint are still current.  Holds a strong model reference
+        # so object identity can never be recycled while the entry is valid.
+        self._key_cache_valid = False
+        self._key_cache_model = None
+        self._key_cache_page: str | None = None
+        self._key_cache_local: object = None
+        self._key_cache_error: object = None
+        self._key_cache_body_key: object = None
+        self._body_key_cache_hits = 0
+        self._body_key_cache_misses = 0
         self._height = 470
         self._editing_kind: str | None = None
         self._saved_game_focus: int | None = None
+        # Header drag state.  _manual_position is the last position chosen by
+        # dragging; it survives snapshot refreshes, page/height changes and
+        # hide/show until the process exits.  The default top-right anchor is
+        # still used until the first actual movement.
+        self._manual_position: tuple[int, int] | None = None
+        self._window_drag_active = False
+        self._window_drag_moved = False
+        self._window_drag_origin: tuple[int, int] | None = None
+        self._window_drag_start: tuple[int, int] | None = None
+        self._window_drag_last: tuple[int, int] | None = None
         self._photos: list[object] = []
         # Persistent per-card cache of row-flag ImageTk.PhotoImage objects.
         # Kept across _render()/_reset_dynamic_refs() so list refreshes, page
@@ -184,6 +267,28 @@ class CoalitionCard:
         self._ring_last_press = 0.0
         self._ring_last_press_xy = (-99.0, -99.0)
         self._ring_drag_moved = False
+        # OPT-12: drag/hover redraw coalescing.  Drag events update OrbitState
+        # immediately but only set this flag; the single auto tick chain is the
+        # sole redraw point (plus the synchronous final release frame).
+        self._ring_pending_draw = False
+        # OPT-13: chunked large Other-list build diagnostics/state.  All fields
+        # are reset and any pending chunk job cancelled by _reset_dynamic_refs.
+        self._other_build_job: str | None = None
+        self._other_build_token = 0
+        self._other_build_done = 0
+        self._other_build_total = 0
+        self._anger_display_position: float | None = None
+        self._anger_display_view = None
+        self._anger_display_from_cached_drag = False
+        self._anger_preheat = anger_preheat.AngerPreheatCache(self)
+        # Persistent "故障诊断" chrome: the button is rebuilt with each page's
+        # tab bar (and with placeholder cards), but its run state / result
+        # queue survive page switches and snapshot rebuilds.
+        self._diagnostics_running = False
+        self._diagnostics_queue: "queue.Queue[tuple]" = queue.Queue()
+        self._diagnostics_button = None
+        self._diagnostics_notice: tuple[str, str] | None = None
+        self._diagnostics_notice_shown = False
         self._reset_dynamic_refs()
 
         self._tkfont = tkfont
@@ -352,6 +457,7 @@ class CoalitionCard:
         """Allow real keyboard typing in one Entry (temporarily activatable)."""
         if self._closed:
             return
+        self._anger_preheat_invalidate()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         if self._editing_kind is None:
             try:
@@ -395,9 +501,28 @@ class CoalitionCard:
                 pass
 
     # --------------------------------------------------------------- geometry
-    def _position(self) -> tuple[int, int]:
+    def _clamp_position(
+        self, x: float, y: float, *, keep_inside: bool = False
+    ) -> tuple[int, int]:
         screen_w = int(self.root.winfo_screenwidth())
         screen_h = int(self.root.winfo_screenheight())
+        if keep_inside:
+            # Dragged cards stay fully visible, including their dynamic height.
+            max_x = max(8, screen_w - WIDTH - 8)
+            max_y = max(8, screen_h - max(1, int(self._height)) - 8)
+        else:
+            # Preserve the historical startup clamp for explicit/default x/y.
+            max_x = max(8, screen_w - 120)
+            max_y = max(8, screen_h - 80)
+        return max(8, min(int(x), max_x)), max(8, min(int(y), max_y))
+
+    def _position(self) -> tuple[int, int]:
+        manual = getattr(self, "_manual_position", None)
+        if manual is not None:
+            x, y = self._clamp_position(manual[0], manual[1], keep_inside=True)
+            self._manual_position = (x, y)
+            return x, y
+        screen_w = int(self.root.winfo_screenwidth())
         if getattr(self.args, "coalition_x", None) is not None:
             x = int(self.args.coalition_x)
         else:
@@ -410,20 +535,143 @@ class CoalitionCard:
             y = int(self.args.coalition_y)
         else:
             y = int(getattr(self.args, "margin_y", 92))
-        x = max(8, min(x, max(8, screen_w - 120)))
-        y = max(8, min(y, max(8, screen_h - 80)))
-        return x, y
+        return self._clamp_position(x, y)
 
     def _place(self) -> None:
         x, y = self._position()
         self.win.geometry(f"{WIDTH}x{self._height}+{x}+{y}")
+
+    @staticmethod
+    def _window_drag_point(event) -> tuple[int, int] | None:
+        try:
+            return int(round(float(event.x_root))), int(round(float(event.y_root)))
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None
+
+    def _cancel_window_drag(self) -> None:
+        self._window_drag_active = False
+        self._window_drag_moved = False
+        self._window_drag_origin = None
+        self._window_drag_start = None
+        self._window_drag_last = None
+
+    def _drag_window_to(self, point: tuple[int, int]) -> bool:
+        if (
+            self._closed
+            or not self._window_drag_active
+            or self._window_drag_origin is None
+            or self._window_drag_start is None
+        ):
+            return False
+        dx = point[0] - self._window_drag_origin[0]
+        dy = point[1] - self._window_drag_origin[1]
+        nx, ny = self._clamp_position(
+            self._window_drag_start[0] + dx,
+            self._window_drag_start[1] + dy,
+            keep_inside=True,
+        )
+        if (nx, ny) == self._window_drag_last:
+            return False
+        self._manual_position = (nx, ny)
+        self._window_drag_last = (nx, ny)
+        self._window_drag_moved = True
+        self._place()
+        return True
+
+    def _on_window_drag_start(self, event):
+        if self._closed:
+            return "break"
+        point = self._window_drag_point(event)
+        if point is None:
+            return "break"
+        if self._editing_kind is not None:
+            self._finish_editing(restore_focus=True)
+        x, y = self._position()
+        self._window_drag_active = True
+        self._window_drag_moved = False
+        self._window_drag_origin = point
+        self._window_drag_start = (x, y)
+        self._window_drag_last = (x, y)
+        return "break"
+
+    def _on_window_drag_motion(self, event):
+        if not self._window_drag_active or self._closed:
+            return "break"
+        point = self._window_drag_point(event)
+        if point is not None:
+            self._drag_window_to(point)
+        return "break"
+
+    def _on_window_drag_end(self, event=None):
+        if not self._window_drag_active:
+            return "break"
+        was_moved = self._window_drag_moved
+        if was_moved and event is not None and not self._closed:
+            point = self._window_drag_point(event)
+            if point is not None:
+                self._drag_window_to(point)
+        self._cancel_window_drag()
+        return "break"
+
+    def _bind_window_drag(self, widget) -> None:
+        """Make one header widget a drag handle without activating the card."""
+        widget.bind("<ButtonPress-1>", self._on_window_drag_start, add="+")
+        widget.bind("<B1-Motion>", self._on_window_drag_motion, add="+")
+        widget.bind("<ButtonRelease-1>", self._on_window_drag_end, add="+")
+        try:
+            widget.configure(cursor="fleur")
+        except Exception:
+            pass
+
+    def _bind_window_drag_tree(self, widget) -> None:
+        self._bind_window_drag(widget)
+        for child in widget.winfo_children():
+            self._bind_window_drag_tree(child)
 
     # ------------------------------------------------------------- lifecycle
     def show(self) -> None:
         if self._closed:
             return
         self.visible = True
-        self._safe_render()
+        status = self._status_now()
+        model = status.get("model")
+        error = status.get("error")
+        page = self._effective_page()
+        try:
+            body_key = self._cached_body_key_for(model, error, page)
+        except Exception:
+            body_key = None
+        try:
+            chrome_key = self._chrome_key_for(model, error)
+        except Exception:
+            chrome_key = None
+        needs_render = (
+            not self._rendered_ok
+            or self._rendered_page != page
+            or body_key is None
+            # K1-A: a degraded (placeholder) anger page retries on the next
+            # show(), but never hot-loops through the 40 ms tick while stable.
+            or self._is_degraded_body_key(self._rendered_body_key)
+            or not self._body_key_matches(body_key, self._rendered_body_key)
+        )
+        if needs_render:
+            # A changed body/page, or a previous render that failed: rebuild
+            # the page from this same status snapshot (never trust a failed
+            # render's key).
+            self._safe_render(status)
+        else:
+            # Same page + same body content and the last full render succeeded:
+            # restore only window/style + lightweight chrome, then resume the
+            # page-1 ring animation schedule that hide() stopped.
+            if chrome_key is None or chrome_key != self._rendered_chrome_key:
+                if model is not None and self._age_label is not None:
+                    self._update_chrome(status)
+                else:
+                    self._refresh_header_age(status)
+            else:
+                self._refresh_header_age(status)
+            if page == "strength" and self._ring_canvas is not None:
+                self._schedule_ring(33)
         self._place()
         try:
             self.win.deiconify()
@@ -438,14 +686,23 @@ class CoalitionCard:
         user32.ShowWindow.restype = wintypes.BOOL
         user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
         self._apply_styles(show=True)
+        if self._effective_page() == "anger":
+            self._anger_preheat_request_start()
+        else:
+            self._anger_preheat_invalidate()
+        self._drain_diagnostics_results()
+        self._present_diagnostics_notice()
 
     def hide(self) -> None:
         if self._closed:
             return
+        self._cancel_window_drag()
         self._finish_editing(restore_focus=True)
         self._stop_ring_animation()
+        self._cancel_anger_transient(commit_hint=True)
         self.visible = False
         self.win.withdraw()
+        self._anger_preheat_invalidate()
 
     def toggle(self) -> None:
         if self.visible:
@@ -454,11 +711,40 @@ class CoalitionCard:
             self.show()
 
     def tick(self) -> None:
-        if self._closed or not self.visible:
+        if self._closed:
             return
-        # Keep the relative age in the header fresh without rebuilding (and
-        # re-rendering the expensive artwork of) the whole page.
-        self._refresh_header_age()
+        self._drain_diagnostics_results()
+        if not self.visible:
+            return
+        status = self._status_now()
+        model = status.get("model")
+        error = status.get("error")
+        page = self._effective_page()
+        self._anger_preheat_sync_tick(model, page)
+        try:
+            # K2: one-entry cache keyed by exact model object + page + error +
+            # full local-state fingerprint; repeated ticks are O(local tuple).
+            body_key = self._cached_body_key_for(model, error, page)
+        except Exception:
+            body_key = None
+        try:
+            chrome_key = self._chrome_key_for(model, error)
+        except Exception:
+            chrome_key = None
+        body_dirty = (
+            not self._rendered_ok
+            or self._rendered_page != page
+            or body_key is None
+            or not self._body_key_matches(body_key, self._rendered_body_key)
+        )
+        chrome_dirty = chrome_key is None or chrome_key != self._rendered_chrome_key
+        # Keep the header date/age, war/stale pills and footer status current
+        # in place from this same status snapshot, even if a body rebuild has
+        # to wait for an active drag/edit gesture.
+        if chrome_dirty and model is not None and self._age_label is not None:
+            self._update_chrome(status)
+        elif not chrome_dirty:
+            self._refresh_header_age(status)
         # Never destroy an Entry the user is actively typing into.
         if self._editing_kind is not None:
             if self._is_foreground():
@@ -469,13 +755,14 @@ class CoalitionCard:
         # Never tear down and rebuild the page under an active drag, a pending
         # throttled cut redraw, or the short locked-slider shake animation.
         if (
-            self._anger_drag_active
+            self._window_drag_active
+            or self._anger_drag_active
             or self._anger_refresh_job is not None
             or self._anger_shake_job is not None
         ):
             return
-        if self._state_key() != self._render_key:
-            self._safe_render()
+        if body_dirty:
+            self._safe_render(status)
 
     def _is_foreground(self) -> bool:
         try:
@@ -497,10 +784,12 @@ class CoalitionCard:
         if not self._is_foreground():
             self._finish_editing(restore_focus=False)
 
-    def _safe_render(self) -> None:
+    def _safe_render(self, status: dict | None = None) -> None:
         """Render without letting a Tk callback error disappear silently."""
+        self._anger_preheat_invalidate()
+        self._rendered_ok = False
         try:
-            self._render()
+            self._render(status)
         except Exception:
             import traceback
 
@@ -508,7 +797,11 @@ class CoalitionCard:
                 self._log("coalition render failed: " + traceback.format_exc().replace("\n", " | "))
             except Exception:
                 pass
-            self._render_key = self._state_key()
+            # Never record a failed render as complete: the next tick()/show()
+            # must retry (the old code stored the current key here, so a failed
+            # render was never retried until some later state change).
+            self._rendered_ok = False
+            self._render_key = None
 
     def close(self) -> None:
         if self._closed:
@@ -529,10 +822,7 @@ class CoalitionCard:
             pass
 
     # --------------------------------------------------------------- helpers
-    def _reset_dynamic_refs(self) -> None:
-        # Cancel any pending slider redraw / shake callbacks from the previous
-        # widget tree before its Labels are destroyed.  Persistent state
-        # (slider_position, anger_gentle_hint) is intentionally kept here.
+    def _cancel_anger_jobs(self) -> None:
         win = getattr(self, "win", None)
         for attr in (
             "_anger_refresh_job", "_anger_shake_job",
@@ -545,22 +835,101 @@ class CoalitionCard:
                 except Exception:
                     pass
             setattr(self, attr, None)
+
+    def _cancel_anger_transient(self, *, commit_hint: bool = True) -> None:
+        """Cancel page-2 gesture work; hide() = cancel the current gesture.
+
+        Persistent state (slider_position, counts, pacify_mode, pacified_tags,
+        suppress_all and an already-committed gentle_hint) is kept.  Every
+        pending refresh/long-press/shake after() is cancelled and all gesture
+        transients are cleared so the next press after show() starts fresh.
+        A shake already in flight is normalised to its old completion state:
+        the chart Label returns to x=y=0, the shake frame is cleared, and for
+        the locked non-no-eligible view the gentle reply hint is committed so
+        the next show() rebuilds the gentle quote (no render during hide).
+        """
+        was_shaking = (
+            getattr(self, "_anger_shake_job", None) is not None
+            or int(getattr(self, "_anger_shake_frame", 0) or 0) != 0
+        )
+        self._cancel_anger_jobs()
         self._anger_shake_token = int(getattr(self, "_anger_shake_token", 0)) + 1
         self._anger_longpress_token = int(getattr(self, "_anger_longpress_token", 0)) + 1
         self._anger_longpress_anim_token = int(getattr(self, "_anger_longpress_anim_token", 0)) + 1
         self._anger_refresh_due = False
         self._anger_drag_active = False
+        self._anger_drag_changed = False
         self._anger_drag_offset = 0.0
         self._anger_drag_last_y = None
         self._anger_drag_origin_y = None
         self._anger_press_origin = None
         self._anger_longpress_triggered = False
         self._anger_force_preview = False
+        self._anger_shake_latched = False
+        self._anger_last_click_at = 0.0
+        self._anger_after_double = False
+        self._anger_wheel_last_shake = 0.0
+        self._anger_longpress_start = 0.0
+        self._anger_longpress_frame = 0
+        self._anger_shake_frame = 0
+        if was_shaking:
+            label = getattr(self, "_anger_chart_label", None)
+            if label is not None:
+                try:
+                    if label.winfo_exists():
+                        label.place_configure(x=0, y=0)
+                except Exception:
+                    pass
+            if commit_hint and not self.anger_gentle_hint:
+                # Old _finish_anger_shake set the reply flag only when the
+                # locked view completed; no-eligible is a neutral empty state
+                # whose dynamic refresh clears it again, so never commit it.
+                if not self._anger_view_is_no_eligible(getattr(self, "_anger_view", None)):
+                    self.anger_gentle_hint = True
+
+    def _reset_dynamic_refs(self) -> None:
+        # Cancel any pending slider redraw / shake callbacks from the previous
+        # widget tree before its Labels are destroyed.  Persistent state
+        # (slider_position, anger_gentle_hint) is intentionally kept here.
+        self._anger_preheat_invalidate()
+        self._anger_display_position = None
+        self._anger_display_view = None
+        self._anger_display_from_cached_drag = False
+        other_job = getattr(self, "_other_build_job", None)
+        if other_job is not None:
+            win = getattr(self, "win", None)
+            if win is not None:
+                try:
+                    win.after_cancel(other_job)
+                except Exception:
+                    pass
+        self._other_build_job = None
+        self._other_build_token = int(getattr(self, "_other_build_token", 0)) + 1
+        self._other_build_done = 0
+        self._other_build_total = 0
+        self._cancel_window_drag()
+        self._cancel_anger_jobs()
+        self._anger_shake_token = int(getattr(self, "_anger_shake_token", 0)) + 1
+        self._anger_longpress_token = int(getattr(self, "_anger_longpress_token", 0)) + 1
+        self._anger_longpress_anim_token = int(getattr(self, "_anger_longpress_anim_token", 0)) + 1
+        self._anger_refresh_due = False
+        self._anger_drag_active = False
+        self._anger_drag_changed = False
+        self._anger_drag_offset = 0.0
+        self._anger_drag_last_y = None
+        self._anger_drag_origin_y = None
+        self._anger_press_origin = None
+        self._anger_longpress_triggered = False
+        self._anger_force_preview = False
+        self._anger_longpress_start = 0.0
+        self._anger_longpress_frame = 0
+        self._anger_shake_frame = 0
         self._anger_last_click_at = 0.0
         self._anger_after_double = False
         self._anger_shake_latched = False
         self._anger_wheel_last_shake = 0.0
         self._anger_chart_label = None
+        self._diagnostics_button = None
         self._anger_mode_label = None
         self._anger_scope_label = None
         self._anger_switch_canvas = None
@@ -588,6 +957,7 @@ class CoalitionCard:
         self._ring_dist = None
         self._ring_size = 0
         self._ring_hover: str | None = None
+        self._ring_pending_draw = False
         self._ring_rows: dict[str, dict[str, object]] = {}
         self._other_member_rows: dict[str, dict[str, object]] = {}
         self._other_canvas = None
@@ -597,16 +967,545 @@ class CoalitionCard:
         self._world_chart_photo = None
         self._world_chart_height = 0
         self._world_view = None
+        self._header_frame = None
+        self._header_left = None
+        self._war_pill = None
+        self._stale_pill = None
+        self._footer_status_label = None
         self._age_label = None
         self._age_model = None
 
-    def _state_key(self) -> object:
+    # ---------------------------------------------------- anger preheat (A)
+    @property
+    def _anger_preheat_pending(self) -> bool:
+        cache = getattr(self, "_anger_preheat", None)
+        return bool(cache.pending) if cache is not None else False
+
+    @property
+    def _anger_preheat_ready_count(self) -> int:
+        cache = getattr(self, "_anger_preheat", None)
+        return int(cache.ready_count) if cache is not None else 0
+
+    @property
+    def _anger_preheat_error(self):
+        cache = getattr(self, "_anger_preheat", None)
+        return cache.error if cache is not None else None
+
+    @property
+    def _anger_preheat_cache(self):
+        cache = getattr(self, "_anger_preheat", None)
+        return cache.frames if cache is not None else []
+
+    @property
+    def _anger_preheat_hits(self) -> int:
+        cache = getattr(self, "_anger_preheat", None)
+        return int(cache.hits) if cache is not None else 0
+
+    def _anger_preheat_invalidate(self) -> None:
+        cache = getattr(self, "_anger_preheat", None)
+        if cache is not None:
+            try:
+                cache.invalidate()
+            except Exception:
+                pass
+
+    def _anger_preheat_request_start(self) -> bool:
+        cache = getattr(self, "_anger_preheat", None)
+        if cache is None:
+            return False
+        try:
+            return bool(cache.start(self))
+        except Exception as exc:
+            try:
+                cache.invalidate()
+                self._log(f"anger preheat disabled: {type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+            return False
+
+    def _anger_preheat_sync_tick(self, model, page) -> None:
+        cache = getattr(self, "_anger_preheat", None)
+        if cache is None:
+            return
+        if model is None:
+            cache.invalidate()
+        else:
+            cache.sync_owner(model=model, page=page)
+
+    def _anger_preheat_cancel_refresh_job(self) -> None:
+        job = getattr(self, "_anger_refresh_job", None)
+        if job is not None:
+            try:
+                self.win.after_cancel(job)
+            except Exception:
+                pass
+            self._anger_refresh_job = None
+        self._anger_refresh_due = False
+
+    def _anger_preheat_show_drag_frame(self) -> bool:
+        """After exact drag state update, show nearest ready cached frame if valid."""
+        if self._closed or not getattr(self, "_anger_drag_active", False):
+            return False
+        cache = getattr(self, "_anger_preheat", None)
+        if cache is None or not cache.active or cache.ready_count <= 0:
+            # A previously shown cached drag frame must never linger once the
+            # cache has been invalidated/mismatched; replace it synchronously.
+            if getattr(self, "_anger_display_from_cached_drag", False):
+                return self._anger_preheat_drag_fallback()
+            return False
+        try:
+            pos = float(self.slider_position)
+        except (TypeError, ValueError):
+            pos = float("nan")
+        if not (pos <= anger_preheat.MAX_GRID_POSITION + 1e-9):
+            # Upward / out-of-range drag keeps the old path.  It must still
+            # replace a cached downward frame that was already on screen.
+            if getattr(self, "_anger_display_from_cached_drag", False):
+                return self._anger_preheat_drag_fallback()
+            return False
+        label = self._anger_chart_label
+        if label is None:
+            return False
+        try:
+            frame = cache.lookup_for_drag(self, self.slider_position)
+        except Exception:
+            self._anger_preheat_invalidate()
+            if getattr(self, "_anger_display_from_cached_drag", False):
+                return self._anger_preheat_drag_fallback()
+            return False
+        if frame is None:
+            if getattr(self, "_anger_display_from_cached_drag", False):
+                return self._anger_preheat_drag_fallback()
+            return False
+        applied = self._anger_preheat_apply_drag_frame(label, frame)
+        if not applied and getattr(self, "_anger_display_from_cached_drag", False):
+            return self._anger_preheat_drag_fallback()
+        return applied
+
+    def _anger_preheat_prepare_foreground(self) -> None:
+        """Serialize a foreground render with any running preheat worker."""
+        cache = getattr(self, "_anger_preheat", None)
+        if cache is None:
+            return
+        try:
+            cache.prepare_foreground_render()
+        except Exception:
+            try:
+                cache.invalidate()
+            except Exception:
+                pass
+
+    def _anger_preheat_drag_fallback(self) -> bool:
+        """Immediately replace a cached drag frame with the exact current render.
+
+        Used only when the drag was previously showing a cached frame and the
+        next motion has no valid frame within the 1px half-cell bound (cache
+        partial/invalidated/mismatch/apply failure).  The cached frame is
+        replaced synchronously; no stale cached position survives a 40ms wait.
+        """
+        if self._closed or not getattr(self, "_anger_drag_active", False):
+            return False
+        self._anger_display_from_cached_drag = False
+        self._anger_preheat_cancel_refresh_job()
+        self._refresh_anger_dynamic()
+        return True
+
+    def _anger_preheat_apply_drag_frame(self, label, frame) -> bool:
+        cache = getattr(self, "_anger_preheat", None)
+        if cache is None or not cache.active or label is None or frame is None:
+            return False
+        photo = getattr(frame, "photo", None)
+        frame_pos = float(getattr(frame, "pos", self.slider_position))
+        if photo is None:
+            self._anger_preheat_invalidate()
+            return False
+        exact = float(self.slider_position)
+        old_photo = self._anger_chart_photo
+        old_display = self._anger_display_position
+        old_display_view = getattr(self, "_anger_display_view", None)
+        old_cached_flag = bool(getattr(self, "_anger_display_from_cached_drag", False))
+        already = (
+            self._anger_chart_photo is photo
+            and self._anger_display_position is not None
+            and abs(float(self._anger_display_position) - frame_pos) <= 1e-12
+        )
+        if not already:
+            try:
+                label.configure(image=photo)
+            except Exception as exc:
+                try:
+                    self._log(f"anger chart refresh failed: {exc}")
+                except Exception:
+                    pass
+                self._rendered_ok = False
+                self._anger_preheat_invalidate()
+                return False
+            # Install the in-memory reference only after Label.configure
+            # succeeded; the exact numeric slider_position is never changed
+            # permanently to the cached grid position.
+            self._anger_chart_photo = photo
+            self._anger_display_position = frame_pos
+        try:
+            self.slider_position = frame_pos
+            self._apply_anger_view_text(frame.view)
+        except Exception as exc:
+            try:
+                self._log(f"anger chart refresh failed: {exc}")
+            except Exception:
+                pass
+            # Roll back the image/photo position and old text view together;
+            # the pending old trailing job (or immediate drag fallback) then
+            # repaints the exact frame.  Never leave new photo + old/mixed text.
+            try:
+                if old_photo is not None:
+                    label.configure(image=old_photo)
+                self._anger_chart_photo = old_photo
+                self._anger_display_position = old_display
+                self._anger_display_view = old_display_view
+                self._anger_display_from_cached_drag = old_cached_flag
+                if isinstance(old_display_view, dict) and old_display is not None:
+                    self.slider_position = float(old_display)
+                    try:
+                        self._apply_anger_view_text(old_display_view)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            self._rendered_ok = False
+            self._anger_preheat_invalidate()
+            return False
+        finally:
+            self.slider_position = exact
+        self._anger_display_view = frame.view
+        self._anger_display_from_cached_drag = True
+        cache.hits += 1
+        # Cached paint covers this position: drop any pending 40ms trailing
+        # redraw so it cannot repaint the whole frame behind the drag.
+        self._anger_preheat_cancel_refresh_job()
+        return True
+
+    def _anger_apply_cached_exact(self, frame, view, status, model) -> bool:
+        """Commit an exact grid frame through the same success tail as refresh."""
+        label = self._anger_chart_label
+        if label is None or frame is None or getattr(frame, "photo", None) is None:
+            return False
+        try:
+            if not label.winfo_exists():
+                return False
+        except Exception:
+            return False
+        old_photo = self._anger_chart_photo
+        old_display = self._anger_display_position
+        old_display_view = getattr(self, "_anger_display_view", None)
+        old_cached_flag = bool(getattr(self, "_anger_display_from_cached_drag", False))
+        exact = float(self.slider_position)
+        try:
+            label.configure(image=frame.photo)
+        except Exception as exc:
+            # K1: failed paint never applies the new copy/numbers or advances
+            # keys; disable the cache and leave the old frame untouched.
+            try:
+                self._log(f"anger chart refresh failed: {exc}")
+            except Exception:
+                pass
+            self._rendered_ok = False
+            self._anger_preheat_invalidate()
+            return False
+        try:
+            self._anger_chart_photo = frame.photo
+            no_eligible = self._apply_anger_view(view)
+            self._apply_anger_view_text(view, no_eligible)
+            self._anger_display_position = float(self.slider_position)
+            self._anger_display_view = view
+            self._anger_display_from_cached_drag = False
+            unit_group = unit_models.unit_group_from_snapshot(model)
+            raw_key = self._anger_body_key_from_view(view, model)
+            self._rendered_ok = True
+            self._store_body_key_cache(model, status.get("error"), self._effective_page(), raw_key)
+            if unit_group == self._anger_unit_group and self._rendered_page == self._effective_page():
+                self._rendered_body_key = raw_key
+                self._render_key = self._state_key_from_parts(
+                    self._rendered_page,
+                    self._rendered_body_key,
+                    self._rendered_chrome_key,
+                    model=model,
+                    error=status.get("error"),
+                )
+        except Exception as exc:
+            try:
+                self._log(f"anger chart refresh failed: {exc}")
+            except Exception:
+                pass
+            try:
+                if old_photo is not None:
+                    label.configure(image=old_photo)
+                self._anger_chart_photo = old_photo
+                self._anger_display_position = old_display
+                self._anger_display_view = old_display_view
+                self._anger_display_from_cached_drag = old_cached_flag
+                if isinstance(old_display_view, dict) and old_display is not None:
+                    self.slider_position = float(old_display)
+                    try:
+                        self._apply_anger_view_text(old_display_view)
+                    except Exception:
+                        pass
+                self.slider_position = exact
+            except Exception:
+                pass
+            self._rendered_ok = False
+            self._anger_preheat_invalidate()
+            return False
+        cache = getattr(self, "_anger_preheat", None)
+        if cache is not None:
+            cache.commit_hits += 1
+        return True
+
+    def _anger_preheat_commit_final(self) -> bool:
+        """Fast exact-grid release commit; False lets the old sync render run."""
+        cache = getattr(self, "_anger_preheat", None)
+        if cache is None or not cache.active:
+            return False
+        # Only an exact grid point can commit from the cache; avoid a
+        # throwaway foreground view when the release is non-grid/upward.
+        if anger_preheat.exact_grid_index(self.slider_position) is None:
+            return False
+        if not getattr(self, "_closed", False) and self._effective_page() != "anger":
+            return False
+        label = self._anger_chart_label
+        if label is None:
+            return False
+        try:
+            status = self._status_now()
+            model = status.get("model")
+            if model is None:
+                return False
+            view = cm.anger_view(
+                model, self.counts, self.suppress_all, cascade_hook=self.cascade_hook,
+                pacify_mode=self.pacify_mode, pacified_tags=self.pacified_tags,
+                slider_position=self.slider_position, gentle_hint=self.anger_gentle_hint,
+                targeter_scope=self.targeter_scope,
+            )
+            if not view.get("available"):
+                return False
+            frame = cache.lookup_exact(self, self.slider_position, fresh_view=view)
+        except Exception as exc:
+            try:
+                self._log(f"anger chart refresh failed: {exc}")
+            except Exception:
+                pass
+            self._rendered_ok = False
+            self._anger_preheat_invalidate()
+            return False
+        if frame is None:
+            return False
+        if not self._anger_apply_cached_exact(frame, view, status, model):
+            return False
+        # Release owns the exact final state now; no new preheat should start.
+        return True
+
+    # ------------------------------------------------- state signatures (OPT-06)
+    def _status_now(self) -> dict:
         status = self.poller.status()
-        model = status.get("model")
-        error = status.get("error")
-        err_key = None
+        return status if isinstance(status, dict) else {}
+
+    def _effective_page(self) -> str:
+        return self.page if self.page in PAGE_KEYS else "strength"
+
+    @staticmethod
+    def _error_key(error) -> object:
         if isinstance(error, dict):
-            err_key = (error.get("kind"), error.get("code"), error.get("status"))
+            return (error.get("kind"), error.get("code"), error.get("status"))
+        if error is None:
+            return None
+        return type(error).__name__
+
+    def _placeholder_body_key(self, error) -> object:
+        return ("placeholder", error is not None, self._error_key(error))
+
+    def _header_right_text(self, model) -> str:
+        if model is None:
+            return "EU4 独立悬浮窗"
+        game = model.get("game") or {}
+        player = model.get("player") or {}
+        source = model.get("source") or {}
+        age = cm.fmt_age(source.get("refreshedAt"))
+        return f"{game.get('date') or '—'} · {player.get('name') or player.get('tag') or '—'} · {age}"
+
+    def _footer_status(self, model, error) -> tuple[str, str]:
+        if model is None:
+            return "", TEXT_DIM
+        source = model.get("source") or {}
+        if error is not None:
+            return "服务重连中，显示上次结果…", TONES["warn"]
+        if model.get("refreshing") is True:
+            return "读取存档中…", TONES["warn"]
+        if source.get("stale") is True:
+            return "存档读取失败，重试中 · 显示上次结果", TONES["warn"]
+        return f"更新于 {cm.fmt_clock(source.get('refreshedAt'))}", TEXT_DIM
+
+    def _chrome_key_for(self, model, error) -> object:
+        """Only the header/footer chrome: never part of the page body key."""
+        if model is None:
+            return ("no-model", error is not None)
+        try:
+            intent = model.get("intention") or {}
+            source = model.get("source") or {}
+            stale = bool(source.get("stale")) or error is not None
+            status_text, status_tone = self._footer_status(model, error)
+            return (
+                "chrome",
+                bool(intent.get("atWar") is True),
+                bool(stale),
+                self._header_right_text(model),
+                status_text,
+                status_tone,
+            )
+        except Exception:
+            return ("chrome-error", type(model).__name__, repr(error))
+
+    def _strength_body_key_from_dist(self, dist) -> object:
+        list_items = dist.get("listItems") or dist.get("items") or []
+        other_item = next((it for it in list_items if isinstance(it, dict) and it.get("isOther")), None)
+        other_members = list(other_item.get("memberItems") or []) if other_item is not None else []
+        expanded = bool(self._other_expanded and other_members)
+        return ("strength", _canonical_key({"dist": dist, "expanded": expanded}))
+
+    def _anger_body_key_from_view(self, view, model=None, *, degraded: bool = False) -> object:
+        if not isinstance(view, dict) or not view.get("available"):
+            return ("anger-unavailable", _canonical_key(view))
+        no_eligible = self._anger_view_is_no_eligible(view)
+        dd = self._anger_drawdown(view)
+        locked = bool(dd.get("locked")) or str(dd.get("state") or "") == "no-intention"
+        effective_gentle = bool(self.anger_gentle_hint) if (locked and not no_eligible) else False
+        effective_slider = self._anger_slider_position(view)
+        live_tags = {str(r.get("tag") or "") for r in (view.get("rows") or []) if isinstance(r, dict)}
+        effective_pacified = tuple(sorted(self.pacified_tags & live_tags)) if self.pacified_tags else ()
+        group = unit_models.unit_group_from_snapshot(model) if model is not None else self._anger_unit_group
+        payload = {
+            "view": view,
+            "slider": effective_slider,
+            "gentle": effective_gentle,
+            "pacified": effective_pacified,
+            "counts": [int(self.counts.get(kind, 0) or 0) for kind in cm.ARMS],
+            "suppress": bool(self.suppress_all),
+            "pacify": bool(self.pacify_mode),
+            "targeterScope": cm.normalize_targeter_scope(self.targeter_scope),
+            "unitGroup": group,
+        }
+        key = ("anger", _canonical_key(payload))
+        # K1 option A: a page whose chart PhotoImage/Label could not be built
+        # still shows the placeholder, but its rendered key is explicitly
+        # marked degraded so it is never mistaken for a completed real chart.
+        return ("anger-degraded", key) if degraded else key
+
+    def _body_key_for(self, model, error, page) -> object:
+        """Content signature of everything that decides the current page body."""
+        if model is None:
+            return self._placeholder_body_key(error)
+        if page == "anger":
+            view = cm.anger_view(
+                model, self.counts, self.suppress_all, cascade_hook=self.cascade_hook,
+                pacify_mode=self.pacify_mode, pacified_tags=self.pacified_tags,
+                slider_position=self.slider_position, gentle_hint=self.anger_gentle_hint,
+                targeter_scope=self.targeter_scope,
+            )
+            return self._anger_body_key_from_view(view, model)
+        if page == "world":
+            view = cm.world_strength_view(model, scope=self.world_scope)
+            return ("world", _canonical_key(view))
+        if page == "guide":
+            return ("guide", _canonical_key(cm.guide_view(model)))
+        dist = cm.strength_distribution(model, targeter_scope=self.targeter_scope)
+        return self._strength_body_key_from_dist(dist)
+
+    # ---------------------------------------------- OPT-06/K2 key cache helpers
+    @staticmethod
+    def _is_degraded_body_key(key) -> bool:
+        return isinstance(key, tuple) and len(key) == 2 and key[0] == "anger-degraded"
+
+    def _raw_body_key(self, body_key) -> object:
+        return body_key[1] if self._is_degraded_body_key(body_key) else body_key
+
+    def _body_key_matches(self, fresh_key, rendered_key) -> bool:
+        """Compare a fresh raw page key with the last rendered key.
+
+        A degraded anger key wraps the raw content key it degraded from: the
+        40 ms tick treats that raw content as current (no hot retry loop while
+        the placeholder is stable); show() explicitly retries degraded pages.
+        """
+        if fresh_key == rendered_key:
+            return True
+        if self._is_degraded_body_key(rendered_key):
+            return fresh_key == rendered_key[1]
+        return False
+
+    def _body_key_local_state(self) -> object:
+        """Every local input that can influence any page's derived body key."""
+        counts = []
+        for kind in cm.ARMS:
+            try:
+                counts.append(int(self.counts.get(kind, 0) or 0))
+            except Exception:
+                counts.append(("raw", repr(self.counts.get(kind))))
+        try:
+            slider = repr(float(self.slider_position))
+        except Exception:
+            slider = repr(self.slider_position)
+        try:
+            pacified = tuple(sorted(str(tag) for tag in self.pacified_tags))
+        except Exception:
+            pacified = repr(self.pacified_tags)
+        return (
+            self.page,
+            tuple(counts),
+            bool(self.suppress_all),
+            slider,
+            bool(self.anger_gentle_hint),
+            bool(self.pacify_mode),
+            pacified,
+            cm.normalize_targeter_scope(self.targeter_scope),
+            cm.normalize_world_scope(self.world_scope),
+            bool(self._other_expanded),
+            id(self.cascade_hook),
+        )
+
+    def _store_body_key_cache(self, model, error, page, raw_body_key) -> None:
+        self._key_cache_valid = True
+        # Strong reference to the exact published model object; a new equal
+        # deepcopy is a different object => one recompute, never an id() hit.
+        self._key_cache_model = model
+        self._key_cache_page = page
+        self._key_cache_local = self._body_key_local_state()
+        self._key_cache_error = self._error_key(error)
+        self._key_cache_body_key = raw_body_key
+
+    def _seed_body_key_cache(self, model, error, page, body_key) -> None:
+        self._store_body_key_cache(model, error, page, self._raw_body_key(body_key))
+
+    def _cached_body_key_for(self, model, error, page) -> object:
+        """Single-entry cache used by the 40 ms tick()/show() body comparison."""
+        local = self._body_key_local_state()
+        error_key = self._error_key(error)
+        if (
+            self._key_cache_valid
+            and self._key_cache_model is model
+            and self._key_cache_page == page
+            and self._key_cache_local == local
+            and self._key_cache_error == error_key
+        ):
+            self._body_key_cache_hits += 1
+            return self._key_cache_body_key
+        self._body_key_cache_misses += 1
+        key = self._body_key_for(model, error, page)
+        self._store_body_key_cache(model, error, page, key)
+        return key
+
+    def _state_key_from_parts(self, page, body_key, chrome_key, model=None, error=None) -> object:
+        # O2: legacy diagnostic tuple (id(model) + old local/status fields +
+        # page/body/chrome keys), used only by _state_key()/tests/diagnostics.
+        # It is NOT the invalidation source of truth; the rendered state lives
+        # in _rendered_ok/_rendered_page/_rendered_body_key/_rendered_chrome_key.
+        err_key = self._error_key(error)
         source = (model or {}).get("source") or {}
         return (
             self.page,
@@ -624,25 +1523,155 @@ class CoalitionCard:
             bool((model or {}).get("refreshing")),
             bool(source.get("stale")),
             err_key,
+            page,
+            body_key,
+            chrome_key,
         )
 
-    def _refresh_header_age(self) -> None:
+    def _state_key(self) -> object:
+        """Legacy diagnostic key (kept compatible for existing callers/tests).
+
+        tick()/show() no longer invalidate on this identity-bearing tuple; they
+        compare the content signatures `_body_key_for` / `_chrome_key_for`
+        through the authoritative `_rendered_*` record.  This method always
+        recomputes (uncached) so diagnostics stay honest even if a test mutates
+        a model dict in place.
+        """
+        status = self._status_now()
+        model = status.get("model")
+        error = status.get("error")
+        page = self._effective_page()
+        try:
+            body_key = self._body_key_for(model, error, page)
+        except Exception as exc:
+            body_key = ("key-error", type(exc).__name__, repr(exc))
+        try:
+            chrome_key = self._chrome_key_for(model, error)
+        except Exception as exc:
+            chrome_key = ("chrome-error", type(exc).__name__, repr(exc))
+        return self._state_key_from_parts(page, body_key, chrome_key, model=model, error=error)
+
+    def _refresh_header_age(self, status: dict | None = None) -> None:
+        # Age text advances with wall time; always read the latest model so a
+        # lightweight tick (no full rebuild) never shows a stale age/date.
         label = self._age_label
-        model = self._age_model
-        if label is None or model is None:
+        if label is None:
+            return
+        if status is None:
+            status = self._status_now()
+        model = status.get("model") if isinstance(status, dict) else None
+        if model is None:
+            model = self._age_model
+        if model is None:
             return
         try:
             if not label.winfo_exists():
                 return
-            game = model.get("game") or {}
-            player = model.get("player") or {}
-            source = model.get("source") or {}
-            age = cm.fmt_age(source.get("refreshedAt"))
-            text = f"{game.get('date') or '—'} · {player.get('name') or player.get('tag') or '—'} · {age}"
+            text = self._header_right_text(model)
+            self._age_model = model
             if str(label.cget("text")) != text:
                 label.configure(text=text)
         except Exception:
             pass
+
+    def _update_chrome(self, status: dict | None = None) -> bool:
+        """Update header/footer text + pills in place without touching the body."""
+        if self._closed:
+            return False
+        if status is None:
+            status = self._status_now()
+        model = status.get("model")
+        error = status.get("error")
+        header = getattr(self, "_header_frame", None)
+        left = getattr(self, "_header_left", None)
+        label = getattr(self, "_age_label", None)
+        if model is None or label is None or header is None or left is None:
+            return False
+        try:
+            if not label.winfo_exists():
+                return False
+            source = model.get("source") or {}
+            stale = bool(source.get("stale")) or error is not None
+            at_war = (model.get("intention") or {}).get("atWar") is True
+            structure_changed = (
+                (self._war_pill is not None) != at_war
+                or (self._stale_pill is not None) != stale
+            )
+            # K4: never destroy/recreate a pill (possibly the widget currently
+            # under the pressed pointer) while a header drag is active.  Text
+            # widgets are still updated in place below; the structural change
+            # stays pending (rendered chrome key is not advanced), so the next
+            # tick after release -- or the next show -- completes it.
+            pending_structure = bool(getattr(self, "_window_drag_active", False)) and structure_changed
+            if not pending_structure:
+                # Only the optional pill canvases are ever created/destroyed,
+                # and only when their visible state actually changes; the
+                # brand tile, wordmark and date/age Label stay alive.  New
+                # pills get the whole-header drag bindings/cursor as build.
+                if not at_war and self._war_pill is not None:
+                    try:
+                        self._war_pill.destroy()
+                    except Exception:
+                        pass
+                    self._war_pill = None
+                if at_war and self._war_pill is None:
+                    pill = self._pill_widget(
+                        left, "战争中", T["warn"], T["warn_soft"], font=self.f_tiny_bold
+                    )
+                    if self._stale_pill is not None:
+                        pill.pack(side="left", anchor="center", padx=(9, 0), before=self._stale_pill)
+                    else:
+                        pill.pack(side="left", anchor="center", padx=(9, 0))
+                    self._bind_window_drag_tree(pill)
+                    self._war_pill = pill
+                if not stale and self._stale_pill is not None:
+                    try:
+                        self._stale_pill.destroy()
+                    except Exception:
+                        pass
+                    self._stale_pill = None
+                if stale and self._stale_pill is None:
+                    pill = self._pill_widget(
+                        left, "上次结果", T["accent"], ACCENT_SOFT, font=self.f_tiny_bold
+                    )
+                    pill.pack(side="left", anchor="center", padx=(6, 0))
+                    self._bind_window_drag_tree(pill)
+                    self._stale_pill = pill
+            right_text = self._header_right_text(model)
+            if str(label.cget("text")) != right_text:
+                label.configure(text=right_text)
+            self._age_model = model
+            status_text, status_tone = self._footer_status(model, error)
+            footer_label = getattr(self, "_footer_status_label", None)
+            if footer_label is not None:
+                try:
+                    if not footer_label.winfo_exists():
+                        footer_label = None
+                except Exception:
+                    footer_label = None
+            if footer_label is not None:
+                if str(footer_label.cget("text")) != status_text:
+                    footer_label.configure(text=status_text)
+                if str(footer_label.cget("fg")) != status_tone:
+                    footer_label.configure(fg=status_tone)
+            if pending_structure:
+                # Keep the old rendered chrome key so every tick while the
+                # drag lasts (and the first tick after release) sees chrome
+                # dirty and retries the structural completion.  The text
+                # widgets above are already current in place.
+                return False
+            self._rendered_chrome_key = self._chrome_key_for(model, error)
+            # O2: legacy diagnostic mirror only.
+            self._render_key = self._state_key_from_parts(
+                self._rendered_page or self._effective_page(),
+                self._rendered_body_key,
+                self._rendered_chrome_key,
+                model=model,
+                error=error,
+            )
+            return True
+        except Exception:
+            return False
 
     def _label(self, parent, text: str, font, fg: str, bg: str = CARD_BG, **kw):
         options = dict(
@@ -729,6 +1758,7 @@ class CoalitionCard:
         Custom troop counts (user input) and the independent page-3
         ``world_scope`` are intentionally left untouched.
         """
+        self._anger_preheat_invalidate()
         self.slider_position = 0.5
         self.suppress_all = False
         self.pacify_mode = False
@@ -740,6 +1770,7 @@ class CoalitionCard:
         """Flip the shared page-1/2 targeter scope and re-render the page."""
         if self.page not in ("strength", "anger"):
             return "break"
+        self._anger_preheat_invalidate()
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=True)
         current = cm.normalize_targeter_scope(
@@ -817,8 +1848,12 @@ class CoalitionCard:
     def _build_header(self, model: dict | None, *, stale: bool) -> None:
         header = self._frame(self.content)
         header.pack(fill="x")
+        self._header_frame = header
+        self._war_pill = None
+        self._stale_pill = None
         left = self._frame(header)
         left.pack(side="left", anchor="w")
+        self._header_left = left
         # Little porcelain "orrery" brand tile before the wordmark.
         try:
             from PIL import ImageTk
@@ -834,25 +1869,173 @@ class CoalitionCard:
         if model is not None:
             intent = model.get("intention") or {}
             if intent.get("atWar") is True:
-                self._pill_widget(
+                self._war_pill = self._pill_widget(
                     left, "战争中", T["warn"], T["warn_soft"], font=self.f_tiny_bold
-                ).pack(side="left", anchor="center", padx=(9, 0))
+                )
+                self._war_pill.pack(side="left", anchor="center", padx=(9, 0))
             if stale:
-                self._pill_widget(
+                self._stale_pill = self._pill_widget(
                     left, "上次结果", T["accent"], ACCENT_SOFT, font=self.f_tiny_bold
-                ).pack(side="left", anchor="center", padx=(6, 0))
-        right_text = "EU4 独立悬浮窗"
-        if model is not None:
-            game = model.get("game") or {}
-            player = model.get("player") or {}
-            source = model.get("source") or {}
-            age = cm.fmt_age(source.get("refreshedAt"))
-            right_text = f"{game.get('date') or '—'} · {player.get('name') or player.get('tag') or '—'} · {age}"
+                )
+                self._stale_pill.pack(side="left", anchor="center", padx=(6, 0))
+        right_text = self._header_right_text(model)
         age_label = self._label(header, right_text, self.f_small, TEXT_MUTED, anchor="e", justify="right")
         age_label.pack(side="right", anchor="center")
         if model is not None:
             self._age_label = age_label
             self._age_model = model
+        else:
+            self._age_label = None
+            self._age_model = None
+        # The whole header (brand tile, wordmark, status pills and date/age
+        # line) is a drag handle.  Binding after construction covers every
+        # rebuilt header on all four pages and the loading/error card too.
+        self._bind_window_drag_tree(header)
+
+    # ------------------------------------------------------- fault diagnostics
+    def _style_diagnostics_button(self, *, hover: bool = False) -> None:
+        canvas = getattr(self, "_diagnostics_button", None)
+        if canvas is None:
+            return
+        try:
+            if not canvas.winfo_exists():
+                return
+            if self._diagnostics_running:
+                fill, outline, fg, cursor = ACCENT_SOFT, "#B9D0FB", ACCENT, ""
+            elif hover:
+                fill, outline, fg, cursor = "#EAF3FF", "#A9C4F7", ACCENT, "hand2"
+            else:
+                fill, outline, fg, cursor = "#F4F8FE", "#D5E4F7", TEXT_MUTED, "hand2"
+            canvas.itemconfigure("diagnostics_bg", fill=fill, outline=outline)
+            canvas.itemconfigure("diagnostics_text", text=("正在诊断…" if self._diagnostics_running else "故障诊断"), fill=fg)
+            canvas.configure(cursor=cursor)
+        except Exception:
+            pass
+
+    def _diagnostics_hover(self, entering: bool) -> None:
+        if not self._diagnostics_running:
+            self._style_diagnostics_button(hover=entering)
+
+    def _build_diagnostics_button(self, parent):
+        canvas = self.tk.Canvas(
+            parent, width=88, height=22, bg=CARD_BG, highlightthickness=0, bd=0, takefocus=0
+        )
+        self._round_rect(
+            canvas, 0.5, 0.5, 87.5, 21.5, 8,
+            fill="#F4F8FE", outline="#D5E4F7", tags=("diagnostics_link", "diagnostics_bg"),
+        )
+        canvas.create_text(
+            44, 10.5, text="故障诊断", font=self.f_tiny, fill=TEXT_MUTED,
+            tags=("diagnostics_link", "diagnostics_text"),
+        )
+        canvas.tag_bind("diagnostics_link", "<Enter>", lambda _e: self._diagnostics_hover(True))
+        canvas.tag_bind("diagnostics_link", "<Leave>", lambda _e: self._diagnostics_hover(False))
+        canvas.tag_bind("diagnostics_link", "<Button-1>", self._on_diagnostics_click)
+        self._diagnostics_button = canvas
+        self._style_diagnostics_button(hover=False)
+        return canvas
+
+    def _build_diagnostics_strip(self) -> None:
+        """Keep the diagnostics entry reachable before any snapshot exists."""
+        strip = self.tk.Canvas(
+            self.content, width=INNER_W, height=24, bg=CARD_BG, highlightthickness=0, bd=0, takefocus=0
+        )
+        strip.pack(fill="x", pady=(8, 0))
+        button = self._build_diagnostics_button(strip)
+        strip.create_window(INNER_W - 2, 12, anchor="e", window=button, width=88, height=22)
+
+    def _on_diagnostics_click(self, _event=None):
+        if self._closed or self._diagnostics_running:
+            return "break"
+        self._diagnostics_running = True
+        self._diagnostics_notice = None
+        self._diagnostics_notice_shown = False
+        self._style_diagnostics_button(hover=False)
+        log_dir = getattr(self.args, "log_dir", None)
+        self._log("故障诊断：开始收集本地诊断包")
+
+        def worker() -> None:
+            try:
+                from .diagnostics import create_bundle
+
+                archive = create_bundle(log_dir=log_dir, redact=True)
+                self._diagnostics_queue.put(("ok", str(archive)))
+            except Exception as exc:
+                try:
+                    import traceback
+
+                    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+                except Exception:
+                    detail = ""
+                self._diagnostics_queue.put(("error", f"{type(exc).__name__}: {exc}", detail))
+
+        threading.Thread(target=worker, name="eu4-coalition-diagnostics", daemon=True).start()
+        return "break"
+
+    def _drain_diagnostics_results(self) -> None:
+        while True:
+            try:
+                result = self._diagnostics_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._diagnostics_running = False
+            kind = result[0] if result else "error"
+            if kind == "ok":
+                archive = result[1]
+                self._diagnostics_notice = ("ok", archive)
+                self._diagnostics_notice_shown = False
+                self._log(f"故障诊断包已生成：{archive}")
+            else:
+                error = result[1] if len(result) > 1 else "未知错误"
+                detail = result[2] if len(result) > 2 else ""
+                self._diagnostics_notice = ("error", error)
+                self._diagnostics_notice_shown = False
+                self._log(f"故障诊断失败：{error} | {detail}")
+            self._style_diagnostics_button(hover=False)
+            if self.visible:
+                self._present_diagnostics_notice()
+
+    def _present_diagnostics_notice(self) -> None:
+        if self._closed or not self.visible:
+            return
+        notice = self._diagnostics_notice
+        if notice is None or self._diagnostics_notice_shown:
+            return
+        kind, payload = notice
+        self._diagnostics_notice_shown = True
+        try:
+            from tkinter import messagebox
+        except Exception:
+            return
+        if kind == "ok":
+            opened = False
+            try:
+                startfile = getattr(os, "startfile", None)
+                if callable(startfile):
+                    startfile(os.path.dirname(payload))
+                    opened = True
+            except Exception:
+                opened = False
+            message = (
+                "诊断包已生成：\n\n"
+                f"{payload}\n\n"
+                "已包含日志、环境和路径摘要，默认已脱敏，不会上传网络。"
+            )
+            if opened:
+                message += "\n\n已打开所在文件夹，把该 ZIP 发给开发者即可。"
+            try:
+                messagebox.showinfo("故障诊断", message, parent=self.win)
+            except Exception:
+                pass
+        else:
+            try:
+                messagebox.showerror(
+                    "故障诊断",
+                    f"诊断包生成失败：\n\n{payload}\n\n详细信息已写入日志，可稍后重试。",
+                    parent=self.win,
+                )
+            except Exception:
+                pass
 
     def _build_tabs(self, model: dict) -> None:
         bar = self.tk.Canvas(self.content, width=INNER_W, height=34, bg=CARD_BG, highlightthickness=0, bd=0, takefocus=0)
@@ -897,32 +2080,30 @@ class CoalitionCard:
                 ))
             bar.tag_bind(tag, "<Button-1>", lambda _e, page=key: self._select_page(page))
             x += tab_w + 4.0
+        diagnostics_button = self._build_diagnostics_button(bar)
+        bar.create_window(
+            INNER_W - 2, 16, anchor="e", window=diagnostics_button, width=88, height=22
+        )
         self._divider(self.content, pady=(4, 0))
 
     def _build_footer(self, model: dict | None, *, error: dict | None) -> None:
         self._divider(self.content, pady=(12, 0))
         footer = self._frame(self.content)
         footer.pack(fill="x", pady=(8, 0))
-        self._label(footer, "F8 隐藏 · Ctrl+Alt+Q 退出 · 点击标签切页", self.f_tiny, TEXT_DIM).pack(side="left")
-        status_text = ""
-        status_tone = TEXT_DIM
-        if model is not None:
-            source = model.get("source") or {}
-            if error is not None:
-                status_text = "服务重连中，显示上次结果…"
-                status_tone = TONES["warn"]
-            elif model.get("refreshing") is True:
-                status_text = "读取存档中…"
-                status_tone = TONES["warn"]
-            elif source.get("stale") is True:
-                status_text = "存档读取失败，重试中 · 显示上次结果"
-                status_tone = TONES["warn"]
-            else:
-                status_text = f"更新于 {cm.fmt_clock(source.get('refreshedAt'))}"
-        self._label(footer, status_text, self.f_tiny, status_tone, anchor="e", justify="right").pack(side="right")
+        self._label(
+            footer,
+            "F8 隐藏 · Ctrl+Alt+Q 退出 · 拖动页眉移动 · 点击标签切页",
+            self.f_tiny,
+            TEXT_DIM,
+        ).pack(side="left")
+        status_text, status_tone = self._footer_status(model, error)
+        self._footer_status_label = self._label(
+            footer, status_text, self.f_tiny, status_tone, anchor="e", justify="right"
+        )
+        self._footer_status_label.pack(side="right")
 
     # ------------------------------------------------------------------ render
-    def _render(self) -> None:
+    def _render(self, status: dict | None = None) -> None:
         if self._closed:
             return
         if self._editing_kind is not None:
@@ -931,14 +2112,18 @@ class CoalitionCard:
         self._clear()
         self._reset_dynamic_refs()
         self._photos = []
-        status = self.poller.status()
+        if status is None:
+            status = self._status_now()
         model = status.get("model")
         error = status.get("error")
+        self._built_body_key = None
         if model is None:
             self._build_header(None, stale=False)
+            self._build_diagnostics_strip()
             self._build_loading_or_error(error)
             self._build_footer(None, error=error)
-            self._finish_render()
+            self._built_body_key = self._placeholder_body_key(error)
+            self._finish_render(model, error)
             return
         source = model.get("source") or {}
         stale = bool(source.get("stale")) or error is not None
@@ -946,7 +2131,7 @@ class CoalitionCard:
         self._build_tabs(model)
         body = self._frame(self.content)
         body.pack(fill="x", pady=(11, 0))
-        page = self.page if self.page in PAGE_KEYS else "strength"
+        page = self._effective_page()
         if page == "anger":
             self._build_anger(body, model)
         elif page == "world":
@@ -956,9 +2141,9 @@ class CoalitionCard:
         else:
             self._build_strength(body, model)
         self._build_footer(model, error=error)
-        self._finish_render()
+        self._finish_render(model, error)
 
-    def _finish_render(self) -> None:
+    def _finish_render(self, model, error) -> None:
         self.content.update_idletasks()
         required = int(self.content.winfo_reqheight())
         screen_h = int(self.root.winfo_screenheight())
@@ -972,7 +2157,23 @@ class CoalitionCard:
         self._place()
         if self.visible:
             self._apply_styles(show=True)
-        self._render_key = self._state_key()
+        page = self._effective_page()
+        body_key = self._built_body_key
+        chrome_key = self._chrome_key_for(model, error)
+        self._rendered_page = page
+        self._rendered_body_key = body_key
+        self._rendered_chrome_key = chrome_key
+        self._rendered_ok = True
+        # K2: seed the one-entry raw-key cache for the page just rendered (the
+        # raw key under a degraded marker is the normal content key).
+        self._seed_body_key_cache(model, error, page, body_key)
+        # O2: legacy diagnostic mirror only; invalidation uses the _rendered_*
+        # fields above, never this identity-bearing tuple.
+        self._render_key = self._state_key_from_parts(
+            page, body_key, chrome_key, model=model, error=error
+        )
+        if self.visible and page == "anger":
+            self._anger_preheat_request_start()
 
     def _build_loading_or_error(self, error: dict | None) -> None:
         body = self._frame(self.content)
@@ -1101,6 +2302,7 @@ class CoalitionCard:
 
     # ------------------------------------------------- 3-D ring animation / drag
     def _stop_ring_animation(self) -> None:
+        self._ring_pending_draw = False
         self._ring_gen = int(getattr(self, "_ring_gen", 0)) + 1
         after_id = getattr(self, "_ring_after_id", None)
         self._ring_after_id = None
@@ -1137,7 +2339,11 @@ class CoalitionCard:
             return
         started = time.perf_counter()
         changed = self._ring_orbit.tick(time.monotonic())
-        if changed:
+        pending = bool(self._ring_pending_draw)
+        if changed or pending:
+            # OPT-12: one redraw for the latest pose/hover queued since the
+            # previous frame; OrbitState.tick() above still advances inertia.
+            self._ring_pending_draw = False
             self._ring_redraw()
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         # Aim for a ~30 fps cadence including the render time itself.
@@ -1227,12 +2433,29 @@ class CoalitionCard:
         self._safe_render()
         return "break"
 
-    def _ring_set_hover(self, key: str | None) -> None:
+    @property
+    def _other_build_pending(self) -> bool:
+        """Read-only diagnostic: True while a scheduled Other-row chunk job exists."""
+        return getattr(self, "_other_build_job", None) is not None
+
+    def _ring_set_hover(self, key: str | None, *, immediate: bool = False) -> None:
         if key == self._ring_hover:
             return
         self._ring_hover = key
         self._ring_apply_hover(key)
-        self._ring_redraw()
+        if self._ring_after_id is None:
+            # Idle/static card (or no animation chain yet): keep the old
+            # immediate hover feedback and establish the single auto chain.
+            immediate = True
+        if immediate:
+            self._ring_pending_draw = False
+            self._ring_redraw()
+            if self._ring_after_id is None:
+                self._schedule_ring(33.0)
+        else:
+            # An auto chain is already in flight: paint the latest hover once
+            # on its next tick instead of redrawing per pointer-move event.
+            self._ring_pending_draw = True
 
     def _on_ring_press(self, event):
         canvas = self._ring_canvas
@@ -1246,11 +2469,14 @@ class CoalitionCard:
             self._ring_orbit.cancel_drag()
             self._ring_hover = None
             self._ring_apply_hover(None)
+            self._ring_pending_draw = False
             self._ring_orbit.reset(now, animate=True)
             try:
                 canvas.configure(cursor="hand2")
             except Exception:
                 pass
+            if self._ring_after_id is None:
+                self._schedule_ring(1.0)
             return "break"
         self._ring_last_press = now
         self._ring_last_press_xy = (float(event.x), float(event.y))
@@ -1260,6 +2486,7 @@ class CoalitionCard:
         if self._ring_hover is not None:
             self._ring_hover = None
             self._ring_apply_hover(None)
+            self._ring_pending_draw = False
             self._ring_redraw()
         try:
             canvas.configure(cursor="fleur")
@@ -1274,7 +2501,11 @@ class CoalitionCard:
         self._ring_orbit.drag(event.x, event.y, now)
         if self._ring_orbit.dragged or self._ring_drag_moved:
             self._ring_drag_moved = True
-            self._ring_redraw()
+            self._ring_pending_draw = True
+            # Only establish the single auto chain if none is in flight; every
+            # drag event still updates OrbitState's pose/speed exactly as before.
+            if self._ring_after_id is None:
+                self._schedule_ring(1.0)
         return "break"
 
     def _on_ring_release(self, event):
@@ -1293,7 +2524,13 @@ class CoalitionCard:
             self._ring_orbit.poke(now)
         key = self._ring_pick_key(event.x, event.y)
         self._ring_orbit.set_hover(key is not None, now)
-        self._ring_set_hover(key)
+        self._ring_set_hover(key, immediate=True)
+        if self._ring_pending_draw:
+            # Final release frame: draw once with the release pose + hover.
+            self._ring_pending_draw = False
+            self._ring_redraw()
+        if self._ring_after_id is None:
+            self._schedule_ring(1.0)
         return "break"
 
     def _on_ring_motion(self, event):
@@ -1329,6 +2566,7 @@ class CoalitionCard:
             self._other_expanded = False
         expanded = bool(self._other_expanded and other_members)
         member_rows = other_members if expanded else []
+        self._built_body_key = self._strength_body_key_from_dist(dist)
         wrap = self._frame(body)
         wrap.pack(fill="x")
         head = self._frame(wrap)
@@ -1501,8 +2739,20 @@ class CoalitionCard:
         if overflow:
             canvas.configure(yscrollincrement=row_step)
 
-        def on_inner_cfg(_event):
-            canvas.configure(scrollregion=canvas.bbox("all"))
+        planned_scroll_h = max(1, total_rows * row_step)
+
+        def on_inner_cfg(_event, _planned_h=planned_scroll_h):
+            # OPT-13: start with the complete planned scroll height and only
+            # ever grow it as chunks append; never shrink/reset the yview while
+            # a partial member list is being populated.
+            bbox = canvas.bbox("all")
+            try:
+                bbox_bottom = int(bbox[3]) if bbox else 0
+            except Exception:
+                bbox_bottom = 0
+            canvas.configure(
+                scrollregion=(0, 0, list_w, max(int(_planned_h), bbox_bottom))
+            )
 
         inner.bind("<Configure>", on_inner_cfg)
         for idx, item in enumerate(list_items):
@@ -1599,56 +2849,115 @@ class CoalitionCard:
             wheel_widgets.append(border)
             for w in wheel_widgets:
                 self._bind_wheel(w, canvas)
+        self._other_build_job = None
+        self._other_build_done = 0
+        self._other_build_total = len(member_rows)
         if member_rows:
             # Expanded Other sub-list: indented, neutral-gray country rows.
             # Each real member keeps its neutral gray rail and shows a greyed
             # real flag when a bundled asset exists; missing assets fall back
             # to a neutral gray block in the same 22px slot (e.g. synthetic
             # AAA).  Text stays muted/regular regardless of war/joined state.
+            # OPT-13: small lists stay fully synchronous; only large lists
+            # (> OTHER_LIST_CHUNK_SYNC_THRESHOLD) use the frame-sliced pump
+            # below, with the first chunk built right here in the handler.
             member_font = (self.font_cn, -12)
-            for member in member_rows:
-                row_bg = CARD_BG
-                rowf = self._frame(inner, bg=row_bg, width=list_w, height=row_h)
-                rowf.pack(fill="x")
-                rowf.pack_propagate(False)
-                member_tag = str(member.get("tag") or "")
-                shown = self._truncate(
-                    str(member.get("label") or member_tag), member_font, member_name_max
+            member_rows_all = member_rows
+            member_total = len(member_rows)
+            member_token = self._other_build_token
+
+            def _append_member_range(_lo, _hi):
+                for member in member_rows_all[_lo:_hi]:
+                    row_bg = CARD_BG
+                    rowf = self._frame(inner, bg=row_bg, width=list_w, height=row_h)
+                    rowf.pack(fill="x")
+                    rowf.pack_propagate(False)
+                    member_tag = str(member.get("tag") or "")
+                    shown = self._truncate(
+                        str(member.get("label") or member_tag), member_font, member_name_max
+                    )
+                    mark = self.tk.Canvas(
+                        rowf, width=rail_w, height=rail_h, bg=row_bg, highlightthickness=0, bd=0, takefocus=0
+                    )
+                    mark.create_rectangle(0, 0, rail_w - 1, rail_h - 1, fill=T["neutral"], outline=T["neutral"])
+                    mark.place(x=member_rail_x, rely=0.5, anchor="w")
+                    badge = self._row_flag_badge(
+                        rowf,
+                        bg=row_bg,
+                        photo=self._row_flag_photo(member_tag, "member"),
+                        fallback_color=T["neutral"],
+                        x=member_badge_x,
+                    )
+                    name_lbl = self._label(rowf, shown, member_font, T["muted"], bg=row_bg)
+                    name_lbl.place(x=member_name_x, rely=0.5, anchor="w")
+                    member_value = member.get("value")
+                    value_txt = cm.fmt_int(member_value) if member_value is not None else "—"
+                    value_color = T["muted"] if member_value is not None else TEXT_DIM
+                    value_lbl = self._label(rowf, value_txt, self.f_num_small, value_color, bg=row_bg)
+                    value_lbl.place(x=value_right, rely=0.5, anchor="e")
+                    member_pct = member.get("pct")
+                    pct_txt = cm.fmt_pct(member_pct) if member_pct is not None else "—"
+                    pct_lbl = self._label(rowf, pct_txt, self.f_num_small, TEXT_MUTED, bg=row_bg)
+                    pct_lbl.place(x=pct_right, rely=0.5, anchor="e")
+                    self._other_member_rows[member_tag] = {
+                        "frame": rowf,
+                        "mark": mark,
+                        "badge": badge,
+                        "labels": (name_lbl, value_lbl, pct_lbl),
+                        "extra_bg": (badge,),
+                    }
+                    border = self.tk.Frame(inner, bg=ROW_DIVIDER, height=1, bd=0, highlightthickness=0)
+                    border.pack(fill="x")
+                    for w in (rowf, mark, badge, name_lbl, value_lbl, pct_lbl, border):
+                        self._bind_wheel(w, canvas)
+
+            def _pump_other_members(_start, _token=member_token):
+                if _token != self._other_build_token:
+                    return
+                # This callback's timer has fired; a new one is installed only
+                # below if more rows remain.
+                self._other_build_job = None
+                if self._closed or self.page != "strength" or not self._other_expanded:
+                    return
+                try:
+                    if not canvas.winfo_exists() or not inner.winfo_exists():
+                        return
+                except Exception:
+                    return
+                _count = (
+                    OTHER_LIST_CHUNK_FIRST_ROWS
+                    if _start == 0
+                    else OTHER_LIST_CHUNK_BATCH_ROWS
                 )
-                mark = self.tk.Canvas(
-                    rowf, width=rail_w, height=rail_h, bg=row_bg, highlightthickness=0, bd=0, takefocus=0
-                )
-                mark.create_rectangle(0, 0, rail_w - 1, rail_h - 1, fill=T["neutral"], outline=T["neutral"])
-                mark.place(x=member_rail_x, rely=0.5, anchor="w")
-                badge = self._row_flag_badge(
-                    rowf,
-                    bg=row_bg,
-                    photo=self._row_flag_photo(member_tag, "member"),
-                    fallback_color=T["neutral"],
-                    x=member_badge_x,
-                )
-                name_lbl = self._label(rowf, shown, member_font, T["muted"], bg=row_bg)
-                name_lbl.place(x=member_name_x, rely=0.5, anchor="w")
-                member_value = member.get("value")
-                value_txt = cm.fmt_int(member_value) if member_value is not None else "—"
-                value_color = T["muted"] if member_value is not None else TEXT_DIM
-                value_lbl = self._label(rowf, value_txt, self.f_num_small, value_color, bg=row_bg)
-                value_lbl.place(x=value_right, rely=0.5, anchor="e")
-                member_pct = member.get("pct")
-                pct_txt = cm.fmt_pct(member_pct) if member_pct is not None else "—"
-                pct_lbl = self._label(rowf, pct_txt, self.f_num_small, TEXT_MUTED, bg=row_bg)
-                pct_lbl.place(x=pct_right, rely=0.5, anchor="e")
-                self._other_member_rows[member_tag] = {
-                    "frame": rowf,
-                    "mark": mark,
-                    "badge": badge,
-                    "labels": (name_lbl, value_lbl, pct_lbl),
-                    "extra_bg": (badge,),
-                }
-                border = self.tk.Frame(inner, bg=ROW_DIVIDER, height=1, bd=0, highlightthickness=0)
-                border.pack(fill="x")
-                for w in (rowf, mark, badge, name_lbl, value_lbl, pct_lbl, border):
-                    self._bind_wheel(w, canvas)
+                _end = min(member_total, _start + max(1, int(_count)))
+                _append_member_range(_start, _end)
+                self._other_build_done = _end
+                if _end < member_total:
+                    _job = None
+                    try:
+                        _job = self.win.after(
+                            int(OTHER_LIST_CHUNK_DELAY_MS),
+                            lambda: _pump_other_members(_end, _token),
+                        )
+                    except Exception:
+                        _job = None
+                    if _token == self._other_build_token and not self._closed:
+                        self._other_build_job = _job
+                    elif _job is not None:
+                        try:
+                            self.win.after_cancel(_job)
+                        except Exception:
+                            pass
+                else:
+                    self._other_build_job = None
+
+            if member_total <= OTHER_LIST_CHUNK_SYNC_THRESHOLD:
+                _append_member_range(0, member_total)
+                self._other_build_done = member_total
+            else:
+                # First chunk synchronously inside the click/render handler;
+                # remaining chunks are scheduled at <=2 ms intervals.
+                _pump_other_members(0)
         self._other_canvas = canvas
         if overflow:
             scroll = self.tk.Scrollbar(
@@ -1695,6 +3004,114 @@ class CoalitionCard:
             return int(self.counts.get(kind, 0))
         return max(0, min(99999, value))
 
+    def _apply_anger_view(self, view) -> bool:
+        """Apply one derived anger view to the persistent local state once.
+
+        Shared by the single-pass page build and the later independent
+        dynamic refreshes (slider drag/wheel, long-press glide, double-click
+        reset, pacify/suppress/custom input).  Returns ``no_eligible``.
+        """
+        self._anger_view = view
+        no_eligible = self._anger_view_is_no_eligible(view)
+        dd = self._anger_drawdown(view)
+        # Keep the persistent reply flag only while the no-intention lock
+        # holds; no-eligible is a neutral empty state, never a gentle reply.
+        if not bool(dd.get("locked")) or no_eligible:
+            self.anger_gentle_hint = False
+        # The model is authoritative: unavailable directions clamp the knob
+        # back to the centre (e.g. a live all-zero baseline has no downward
+        # travel; a fresh no-intention snapshot locks it at the centre).
+        self.slider_position = self._anger_slider_position(view)
+        # Drop tags of countries that vanished from the current rows.
+        live_tags = {
+            str(r.get("tag") or "") for r in (view.get("rows") or []) if isinstance(r, dict)
+        }
+        if self.pacified_tags:
+            self.pacified_tags.intersection_update(live_tags)
+        return no_eligible
+
+    def _apply_anger_view_text(self, view, no_eligible: bool | None = None) -> None:
+        """Apply the right-top mode text and the right-column unit numbers."""
+        if no_eligible is None:
+            no_eligible = self._anger_view_is_no_eligible(view)
+        angry = int(view.get("angryCount") or 0)
+        mode = view.get("mode")
+        state = self._anger_slider(view)
+        if mode == "cut":
+            trig = self._anger_trigger(view)
+            try:
+                up = max(0.0, min(1.0, float(state.get("upFraction") or 0.0)))
+            except (TypeError, ValueError):
+                up = self.drawdown_fraction
+            position = self.slider_position
+            at_notch = bool(trig is not None and abs(position - trig) <= 1e-5)
+            if at_notch:
+                suffix = " · 首国开始愤怒"
+            elif up >= 0.9995 and not bool(state.get("extendedRange")):
+                suffix = " · 裁至0"
+            else:
+                suffix = f" · 裁军 {int(round(up * 100.0))}%"
+            mode_text = f"{angry} 国愤怒{suffix}"
+            mode_color = T["accent"]
+        elif mode == "reinforce":
+            try:
+                down = max(0.0, min(1.0, float(state.get("downFraction") or 0.0)))
+            except (TypeError, ValueError):
+                down = self.reinforce_fraction
+            zero_baseline = (
+                str(state.get("clearState") or "") == "already-zero"
+                or int(state.get("angryAtBaseline") or 0) == 0
+            )
+            if zero_baseline and down < 0.9995:
+                mode_text = f"0 国愤怒 · 清零预览 {int(round(down * 100.0))}%"
+            elif zero_baseline:
+                mode_text = "全部为 0 · 已清零"
+            elif down >= 0.9995:
+                mode_text = "全部为 0 · 增兵清零"
+            else:
+                mode_text = f"{angry} 国愤怒 · 增兵清零 {int(round(down * 100.0))}%"
+            mode_color = T["good"]
+        elif mode == "suppress":
+            mode_text = "全部为 0 · 一键归零"
+            mode_color = T["good"]
+        elif mode == "pacify":
+            mode_text = f"{angry} 国愤怒 · 外交安抚"
+            mode_color = T["accent"] if angry else T["good"]
+        elif mode == "custom":
+            mode_text = f"{angry} 国愤怒 · 自定义增兵后"
+            mode_color = T["accent"]
+        else:
+            mode_text = f"{angry} 国愤怒 · 当前实际"
+            mode_color = T["muted"] if angry else T["good"]
+        if no_eligible:
+            # There are targeters, but none can currently coalition us: do not
+            # pretend this is an "actual 0 angry" reading or a gentle hint.
+            mode_text = NO_ELIGIBLE_STRENGTH_TEXT
+            mode_color = TEXT_MUTED
+        # A signed preview depends on the player's per-arm marginal gains.
+        # When the runtime did not publish one (or published an unverified
+        # block during a transient S-cache mismatch) say so next to the title
+        # instead of letting the numbers imply more certainty than we have.
+        if mode in ("cut", "reinforce") and not no_eligible:
+            try:
+                preview_strength = float(
+                    view.get("removedS") if mode == "cut" else view.get("reinforcedS")
+                ) or 0.0
+            except (TypeError, ValueError):
+                preview_strength = 0.0
+            if preview_strength > 0.0:
+                known_map = state.get("gainsKnown") if isinstance(state.get("gainsKnown"), dict) else {}
+                if any(known_map.get(arm) is False for arm in cm.ARMS):
+                    mode_text += " · 增益暂不可用"
+                if state.get("gainsVerified") is False:
+                    mode_text += " · 增益未校核"
+        cascade_rounds = int(view.get("cascadeRounds") or 0)
+        if cascade_rounds:
+            mode_text += f" · 连锁 {cascade_rounds} 轮"
+        if self._anger_mode_label is not None:
+            self._anger_mode_label.configure(text=mode_text, fg=mode_color)
+        self._update_anger_cut_panel(view)
+
     def _build_anger(self, body, model: dict) -> None:
         view = cm.anger_view(
             model, self.counts, self.suppress_all, cascade_hook=self.cascade_hook,
@@ -1702,15 +3119,17 @@ class CoalitionCard:
             slider_position=self.slider_position, gentle_hint=self.anger_gentle_hint,
             targeter_scope=self.targeter_scope,
         )
-        if not view["available"]:
+        if not view.get("available"):
+            self._built_body_key = self._anger_body_key_from_view(view, model)
             self._build_unavailable(body, view["title"], view["message"])
             return
-        self._anger_view = view
-        no_eligible = self._anger_view_is_no_eligible(view)
-        dd = self._anger_drawdown(view)
-        if not bool(dd.get("locked")) or no_eligible:
-            self.anger_gentle_hint = False
-        self.slider_position = self._anger_slider_position(view)
+        # One derived view drives the whole page build: apply the persistent
+        # local state first, then paint the single chart/PhotoImage, then apply
+        # the final mode text + unit numbers from that same view.
+        no_eligible = self._apply_anger_view(view)
+        self._anger_display_position = float(self.slider_position)
+        self._anger_display_view = view
+        self._anger_display_from_cached_drag = False
 
         head = self._frame(body)
         head.pack(fill="x")
@@ -1727,22 +3146,33 @@ class CoalitionCard:
         chart_holder = self._frame(main, width=chart_w, height=chart_h)
         chart_holder.pack(side="left", anchor="n")
         chart_holder.pack_propagate(False)
-        anger_pil = charts.render_anger_chart(
+        anger_pil = anger_preheat.render_locked(
             view, chart_w, chart_h, T, right_reserve=ANGER_SWITCH_RESERVE
         )
-        chart_label, _ = self._photo_label(anger_pil, chart_holder, width=chart_w, height=chart_h)
+        # OPT-02: one chart render -> one final chart PhotoImage.  The Label is
+        # constructed with that image directly (no throwaway _photo_label
+        # PhotoImage and no replacement later in this build).
+        self._anger_chart_photo = None
+        chart_failed = False
+        try:
+            from PIL import ImageTk
+
+            chart_photo = ImageTk.PhotoImage(anger_pil)
+            chart_label = self.tk.Label(
+                chart_holder, image=chart_photo, bg=CARD_BG, bd=0, highlightthickness=0
+            )
+            self._anger_chart_photo = chart_photo
+        except Exception as exc:
+            chart_failed = True
+            self._log(f"chart image unavailable: {exc}")
+            chart_label = self._label(
+                chart_holder, "图表渲染不可用", self.f_small, TEXT_DIM, bg=CARD_BG, width=1
+            )
         # place (not pack) in the fixed-size holder so the whole artwork can
         # jitter horizontally for the case-3 denied-swipe feedback without
         # disturbing either the right column or the embedded pacify pill.
         chart_label.place(x=0, y=0, width=chart_w, height=chart_h)
         self._anger_chart_label = chart_label
-        try:
-            from PIL import ImageTk
-
-            self._anger_chart_photo = ImageTk.PhotoImage(anger_pil)
-            chart_label.configure(image=self._anger_chart_photo)
-        except Exception as exc:
-            self._log(f"anger chart image unavailable: {exc}")
 
         # ---- The centred bidirectional slider (up = army-cut preview, down =
         # reinforce-until-clear preview) and the small "外交安抚" pill are
@@ -1912,7 +3342,11 @@ class CoalitionCard:
             self._anger_vars[kind] = var
             self._anger_entries[kind] = entry
 
-        self._refresh_anger_dynamic()
+        self._apply_anger_view_text(view, no_eligible)
+        # K1-A: PhotoImage/Label failure leaves the visible placeholder; mark
+        # the rendered key explicitly degraded (never a completed real chart).
+        # Stable content is not hot-retried by tick(); show()/state change retry.
+        self._built_body_key = self._anger_body_key_from_view(view, model, degraded=chart_failed)
 
     def _anger_slider_at(self, x: float, y: float) -> bool:
         """True when logical chart pixel (x, y) is on the centred slider."""
@@ -1958,10 +3392,17 @@ class CoalitionCard:
         """True when the baseline is already all-zero (no anger to clear).
 
         In this state there is no meaningful partial reinforcement amount:
-        the first downward drag/wheel movement auto-glides straight to the
-        bottom cleared preview (zero extra troops), and the one-second long
-        press does the same deliberately.  Once there the knob can be moved
-        normally (for example back up toward zero-army disarm previews).
+        the lower half has no intermediate detents.  A downward gesture from
+        above walks back through the upper half to the centre first; only a
+        further downward movement at the centre snaps instantly to the bottom
+        cleared preview (zero extra troops).  From the bottom, moving up goes
+        to the centre first.  The one-second long press still jumps straight
+        to the bottom deliberately.
+
+        The empty upward stretch between the centre and the first-anger red
+        dot also has no intermediate cells: any upward move from the centre
+        lands on the red dot at once, and moving down from the dot returns to
+        the centre at once.
         """
         state = self._anger_slider(view)
         return str(state.get("clearState") or "") == "already-zero"
@@ -2130,7 +3571,14 @@ class CoalitionCard:
             self._zero_custom_inputs()
 
     def _apply_slider_position(
-        self, position, *, snap=True, schedule=True, leave_detent=False
+        self,
+        position,
+        *,
+        snap=True,
+        schedule=True,
+        leave_detent=False,
+        downward: bool | None = None,
+        force_bottom: bool = False,
     ) -> bool:
         """Set the live centred position in [0, 1], gated by the model.
 
@@ -2149,6 +3597,55 @@ class CoalitionCard:
         if not math.isfinite(f):
             return False
         f = max(low, min(high, f))
+        if self._anger_down_is_preview_only() and not force_bottom:
+            old = float(self.slider_position)
+            centre = 0.5
+            eps = 1e-9
+            first_anger = self._anger_trigger()
+            if f < centre - eps:
+                if old <= eps:
+                    # Leaving the bottom: only the centre is reachable; the
+                    # lower half has no intermediate resting/detent states.
+                    f = 0.0 if f <= eps else centre
+                elif old <= centre + eps:
+                    # At the centre: only a further downward movement snaps to
+                    # the bottom cleared preview.
+                    f = 0.0 if downward is True else centre
+                else:
+                    # Coming down from above: this event parks the knob at the
+                    # centre.  A further downward event performs the snap.
+                    f = centre
+            elif f <= centre + eps:
+                f = centre
+            elif first_anger is not None and f > centre + eps:
+                if old <= centre + eps:
+                    # No-information gap: nothing on the chart changes between
+                    # the centre and the red first-anger gem, so treat the gap
+                    # as one cell.  The first upward move from the centre
+                    # lands on the gem even if the pointer jumped further;
+                    # the next upward event above the gem moves normally.
+                    if downward is False:
+                        f = first_anger
+                    elif downward is True:
+                        f = centre
+                elif f < first_anger - eps:
+                    # Between centre and gem: downward returns straight to the
+                    # centre; upward lands on the gem (from above, park on the
+                    # gem first).
+                    if old < first_anger - eps:
+                        f = centre if downward is True else first_anger
+                    elif old <= first_anger + eps:
+                        f = centre if downward is True else first_anger
+                    else:
+                        f = first_anger
+                elif (
+                    old <= first_anger + eps
+                    and downward is None
+                    and f > first_anger + eps
+                ):
+                    # A release at the gem must not let a far-off pointer
+                    # coordinate skip the cell the drag actually landed on.
+                    f = first_anger
         if snap:
             try:
                 trig = self._anger_trigger()
@@ -2186,7 +3683,7 @@ class CoalitionCard:
             return True
         return False
 
-    def _apply_anger_slider_y(self, y, offset=0.0, *, schedule=True) -> bool:
+    def _apply_anger_slider_y(self, y, offset=0.0, *, schedule=True, downward=None) -> bool:
         try:
             raw = charts.anger_slider_fraction(
                 float(y) - float(offset), ANGER_CHART_W, ANGER_CHART_H, ANGER_SWITCH_RESERVE
@@ -2195,7 +3692,7 @@ class CoalitionCard:
             raw = None
         if raw is None:
             return False
-        return self._apply_slider_position(raw, snap=True, schedule=schedule)
+        return self._apply_slider_position(raw, snap=True, schedule=schedule, downward=downward)
 
     def _schedule_anger_refresh(self) -> None:
         """Coalesce high-rate drag/scroll events into a 40 ms trailing redraw."""
@@ -2214,12 +3711,19 @@ class CoalitionCard:
         if self._closed or not self._anger_refresh_due:
             return
         self._anger_refresh_due = False
+        if self._anger_drag_active:
+            if self._anger_preheat_show_drag_frame():
+                return
+            if getattr(self, "_anger_display_from_cached_drag", False):
+                self._anger_preheat_drag_fallback()
+                return
         self._refresh_anger_dynamic()
 
     def _on_anger_chart_drag(self, event):
         if not self._anger_drag_active:
             self._set_anger_cursor(event.x, event.y)
             return "break"
+        previous_y = self._anger_drag_last_y
         self._anger_drag_last_y = float(event.y)
         if self._anger_longpress_triggered:
             # The zero-animation auto-bottom owns the knob until release.
@@ -2237,10 +3741,9 @@ class CoalitionCard:
                     self._anger_shake_latched = True
                     self._start_anger_shake()
             return "break"
-        # Desired UX: when the baseline has no angry AI at all, there is no
-        # meaningful partial clear amount.  As soon as the gesture moves
-        # downward, snap instantly (zero animation) to the bottom preview.
-        if self._anger_down_is_preview_only() and self.slider_position > 0.0005:
+        downward = None
+        if self._anger_down_is_preview_only():
+            downward = previous_y is not None and float(event.y) > float(previous_y) + 1e-9
             try:
                 raw = charts.anger_slider_fraction(
                     float(event.y) - self._anger_drag_offset,
@@ -2248,11 +3751,25 @@ class CoalitionCard:
                 )
             except Exception:
                 raw = None
-            if raw is not None and raw < self.slider_position - 1e-6:
+            # Already-zero baseline: the knob walks back through the upper
+            # half normally; only a further downward motion *at the centre*
+            # snaps straight to the bottom cleared preview.
+            if (
+                raw is not None
+                and raw < 0.5 - 1e-9
+                and abs(self.slider_position - 0.5) <= 1e-9
+                and downward
+            ):
                 self._start_anger_glide_to_bottom()
                 return "break"
-        if self._apply_anger_slider_y(event.y, self._anger_drag_offset, schedule=True):
+        if self._apply_anger_slider_y(
+            event.y, self._anger_drag_offset, schedule=True, downward=downward
+        ):
             self._anger_drag_changed = True
+        if not self._anger_preheat_show_drag_frame() and getattr(
+            self, "_anger_display_from_cached_drag", False
+        ):
+            self._anger_preheat_drag_fallback()
         return "break"
 
     def _on_anger_chart_release(self, event=None):
@@ -2287,7 +3804,9 @@ class CoalitionCard:
         self._anger_refresh_due = False
         if self._anger_drag_changed:
             self._anger_drag_changed = False
-            self._refresh_anger_dynamic()
+            if not self._anger_preheat_commit_final():
+                self._refresh_anger_dynamic()
+        self._anger_display_from_cached_drag = False
         return "break"
 
     def _on_anger_chart_wheel(self, event):
@@ -2307,10 +3826,11 @@ class CoalitionCard:
             delta < 0.0
             and self._anger_down_is_preview_only()
             and self._anger_can_slide_down()
-            and self.slider_position > 0.0005
+            and abs(self.slider_position - 0.5) <= 1e-9
         ):
-            # No anger at baseline -> any downward wheel gesture jumps
-            # straight to the bottom cleared preview with zero animation.
+            # No anger at baseline -> downward notches walk back through the
+            # upper half normally; once the knob is parked at the centre, one
+            # more downward notch snaps straight to the bottom (zero animation).
             self._start_anger_glide_to_bottom()
             return "break"
         self._cancel_anger_longpress_animation()
@@ -2324,11 +3844,13 @@ class CoalitionCard:
         # One standard notch moves the knob by 1% of the full rail (2 logical
         # px).  The upper half is the army-cut range: 50 notches from the
         # centre to the zero-army top, still 2% of the cut range per notch.
+        preview_only = self._anger_down_is_preview_only()
         self._apply_slider_position(
             self.slider_position + 0.01 * notches,
             snap=True,
             schedule=True,
             leave_detent=True,
+            downward=(notches < 0.0) if preview_only else None,
         )
         return "break"
 
@@ -2395,7 +3917,7 @@ class CoalitionCard:
         self._anger_longpress_start = float(self.slider_position)
         self._anger_longpress_frame = 0
         self._anger_longpress_anim_job = None
-        self._apply_slider_position(0.0, snap=False, schedule=False)
+        self._apply_slider_position(0.0, snap=False, schedule=False, force_bottom=True)
         if self._anger_refresh_job is not None:
             try:
                 self.win.after_cancel(self._anger_refresh_job)
@@ -2537,6 +4059,7 @@ class CoalitionCard:
         """Toggle the pacify sandbox; leaving it clears the calmed tags."""
         if self._anger_chart_label is None:
             return "break"
+        self._anger_preheat_invalidate()
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=True)
         if self.pacify_mode:
@@ -2556,6 +4079,7 @@ class CoalitionCard:
         """Zero one hot red pillar (add its tag to the pacify set) and redraw."""
         if not self.pacify_mode or self._anger_chart_label is None:
             return "break"
+        self._anger_preheat_invalidate()
         view = self._anger_view
         if not isinstance(view, dict) or not tag:
             return "break"
@@ -2668,7 +4192,7 @@ class CoalitionCard:
                 return
         except Exception:
             return
-        status = self.poller.status()
+        status = self._status_now()
         model = status.get("model")
         if model is None:
             return
@@ -2680,116 +4204,69 @@ class CoalitionCard:
         )
         if not view.get("available"):
             return
-        self._anger_view = view
-        no_eligible = self._anger_view_is_no_eligible(view)
-        dd = self._anger_drawdown(view)
-        # Keep the persistent reply flag only while the no-intention lock holds;
-        # no-eligible is a neutral empty state, never a gentle-player reply.
-        if not bool(dd.get("locked")) or no_eligible:
-            self.anger_gentle_hint = False
-        # The model is authoritative: unavailable directions clamp the knob
-        # back to the centre (e.g. live all-zero baseline has no downward travel;
-        # a fresh no-intention snapshot locks it at the centre).
-        self.slider_position = self._anger_slider_position(view)
-        # Drop tags of countries that vanished from the current snapshot/rows.
-        live_tags = {
-            str(r.get("tag") or "") for r in (view.get("rows") or []) if isinstance(r, dict)
-        }
-        if self.pacified_tags:
-            self.pacified_tags.intersection_update(live_tags)
+        cache = getattr(self, "_anger_preheat", None)
+        if cache is not None and cache.active:
+            try:
+                cached = cache.lookup_exact(self, self.slider_position, fresh_view=view)
+            except Exception:
+                cached = None
+                self._anger_preheat_invalidate()
+            if cached is not None:
+                if self._anger_apply_cached_exact(cached, view, status, model):
+                    return
+                # Cached apply failed (cache invalidated above): fall through to
+                # the original render path with its K1 failure semantics.
         try:
             from PIL import ImageTk
 
-            pil = charts.render_anger_chart(
+            self._anger_preheat_prepare_foreground()
+            pil = anger_preheat.render_locked(
                 view, ANGER_CHART_W, ANGER_CHART_H, T, right_reserve=ANGER_SWITCH_RESERVE
             )
             photo = ImageTk.PhotoImage(pil)
-            self._anger_chart_photo = photo
             label.configure(image=photo)
         except Exception as exc:
+            # K1: a failed dynamic paint must not apply the new copy/numbers,
+            # replace the view/photo or advance any rendered key.  Keep the old
+            # image/view/text consistent and mark not-ok so the next tick does
+            # a full retry render.
             self._log(f"anger chart refresh failed: {exc}")
-        angry = int(view.get("angryCount") or 0)
-        mode = view.get("mode")
-        state = self._anger_slider(view)
-        if mode == "cut":
-            trig = self._anger_trigger(view)
-            try:
-                up = max(0.0, min(1.0, float(state.get("upFraction") or 0.0)))
-            except (TypeError, ValueError):
-                up = self.drawdown_fraction
-            position = self.slider_position
-            at_notch = bool(trig is not None and abs(position - trig) <= 1e-5)
-            if at_notch:
-                suffix = " · 首国开始愤怒"
-            elif up >= 0.9995 and not bool(state.get("extendedRange")):
-                suffix = " · 裁至0"
-            else:
-                suffix = f" · 裁军 {int(round(up * 100.0))}%"
-            mode_text = f"{angry} 国愤怒{suffix}"
-            mode_color = T["accent"]
-        elif mode == "reinforce":
-            try:
-                down = max(0.0, min(1.0, float(state.get("downFraction") or 0.0)))
-            except (TypeError, ValueError):
-                down = self.reinforce_fraction
-            zero_baseline = (
-                str(state.get("clearState") or "") == "already-zero"
-                or int(state.get("angryAtBaseline") or 0) == 0
+            self._rendered_ok = False
+            return
+        # Install the in-memory photo reference only after all three steps
+        # (render -> PhotoImage -> Label.configure) succeeded.
+        self._anger_chart_photo = photo
+        no_eligible = self._apply_anger_view(view)
+        self._anger_display_position = float(self.slider_position)
+        self._apply_anger_view_text(view, no_eligible)
+        self._anger_display_view = view
+        self._anger_display_from_cached_drag = False
+        # Advance the rendered body signature from this same status/model/view
+        # so the next tick() does not rebuild the whole page for data already
+        # painted here.  Header/footer chrome is deliberately NOT claimed: if
+        # this model changed chrome, the next tick updates it via the
+        # lightweight path instead of repainting the body.
+        unit_group = unit_models.unit_group_from_snapshot(model)
+        raw_key = self._anger_body_key_from_view(view, model)
+        self._rendered_ok = True
+        self._store_body_key_cache(model, status.get("error"), self._effective_page(), raw_key)
+        if unit_group == self._anger_unit_group and self._rendered_page == self._effective_page():
+            self._rendered_body_key = raw_key
+            # O2: legacy diagnostic mirror only.
+            self._render_key = self._state_key_from_parts(
+                self._rendered_page,
+                self._rendered_body_key,
+                self._rendered_chrome_key,
+                model=model,
+                error=status.get("error"),
             )
-            if zero_baseline and down < 0.9995:
-                mode_text = f"0 国愤怒 · 清零预览 {int(round(down * 100.0))}%"
-            elif zero_baseline:
-                mode_text = "全部为 0 · 已清零"
-            elif down >= 0.9995:
-                mode_text = "全部为 0 · 增兵清零"
-            else:
-                mode_text = f"{angry} 国愤怒 · 增兵清零 {int(round(down * 100.0))}%"
-            mode_color = T["good"]
-        elif mode == "suppress":
-            mode_text = "全部为 0 · 一键归零"
-            mode_color = T["good"]
-        elif mode == "pacify":
-            mode_text = f"{angry} 国愤怒 · 外交安抚"
-            mode_color = T["accent"] if angry else T["good"]
-        elif mode == "custom":
-            mode_text = f"{angry} 国愤怒 · 自定义增兵后"
-            mode_color = T["accent"]
-        else:
-            mode_text = f"{angry} 国愤怒 · 当前实际"
-            mode_color = T["muted"] if angry else T["good"]
-        if no_eligible:
-            # There are targeters, but none can currently coalition us: do not
-            # pretend this is an "actual 0 angry" reading or a gentle hint.
-            mode_text = NO_ELIGIBLE_STRENGTH_TEXT
-            mode_color = TEXT_MUTED
-        # A signed preview depends on the player's per-arm marginal gains.
-        # When the runtime did not publish one (or published an unverified
-        # block during a transient S-cache mismatch) say so next to the title
-        # instead of letting the numbers imply more certainty than we have.
-        if mode in ("cut", "reinforce") and not no_eligible:
-            try:
-                preview_strength = float(
-                    view.get("removedS") if mode == "cut" else view.get("reinforcedS")
-                ) or 0.0
-            except (TypeError, ValueError):
-                preview_strength = 0.0
-            if preview_strength > 0.0:
-                known_map = state.get("gainsKnown") if isinstance(state.get("gainsKnown"), dict) else {}
-                if any(known_map.get(arm) is False for arm in cm.ARMS):
-                    mode_text += " · 增益暂不可用"
-                if state.get("gainsVerified") is False:
-                    mode_text += " · 增益未校核"
-        cascade_rounds = int(view.get("cascadeRounds") or 0)
-        if cascade_rounds:
-            mode_text += f" · 连锁 {cascade_rounds} 轮"
-        if self._anger_mode_label is not None:
-            self._anger_mode_label.configure(text=mode_text, fg=mode_color)
-        self._update_anger_cut_panel(view)
-        self._render_key = self._state_key()
+        if self.visible and self._effective_page() == "anger" and not self._anger_drag_active:
+            self._anger_preheat_request_start()
 
     def _on_toggle_suppress(self, _event=None):
         if self._anger_chart_label is None:
             return "break"
+        self._anger_preheat_invalidate()
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=True)
         # The old "归零~" demo and pacify mode are mutually exclusive: entering
@@ -2802,6 +4279,7 @@ class CoalitionCard:
         return "break"
 
     def _on_entry_click(self, _event, kind: str, entry):
+        self._anger_preheat_invalidate()
         was_cut = abs(float(self.slider_position) - 0.5) > 1e-12 or (
             isinstance(self._anger_view, dict) and self._anger_view.get("mode") in ("cut", "reinforce")
         )
@@ -2814,6 +4292,7 @@ class CoalitionCard:
         return "break"
 
     def _on_custom_key(self, kind: str) -> None:
+        self._anger_preheat_invalidate()
         value = self._parse_entry_value(kind)
         self.counts[kind] = value
         self.slider_position = 0.5
@@ -2826,6 +4305,7 @@ class CoalitionCard:
         self._refresh_anger_dynamic()
 
     def _on_clear_custom(self) -> None:
+        self._anger_preheat_invalidate()
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=True)
         for kind in cm.ARMS:
@@ -2843,6 +4323,7 @@ class CoalitionCard:
     # ----------------------------------------------------------- page 3: world
     def _build_world(self, body, model: dict) -> None:
         view = cm.world_strength_view(model, scope=self.world_scope)
+        self._built_body_key = ("world", _canonical_key(view))
         if not view["available"]:
             self._build_unavailable(body, view["title"], view["message"])
             return
@@ -2916,6 +4397,7 @@ class CoalitionCard:
     # ----------------------------------------------------------- page 4: guide
     def _build_guide(self, body, model: dict) -> None:
         guide = cm.guide_view(model)
+        self._built_body_key = ("guide", _canonical_key(guide))
         # "星盘手札": one illustrated field-guide image.  Every word is read
         # from guide_view at render time; the unwired "详细说明（暂未接入）"
         # footer is painted by the renderer and has no click binding.
@@ -2929,6 +4411,7 @@ class CoalitionCard:
     def _select_page(self, page: str) -> None:
         if page not in PAGE_KEYS or page == self.page:
             return
+        self._anger_preheat_invalidate()
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=True)
         self.page = page

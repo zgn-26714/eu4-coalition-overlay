@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .applog import DEFAULT_MAX_BYTES, resolve_log_dir, rotate_file
 from .coalition_model import CoalitionModelError, snapshot_signature, validate_snapshot
 
 
@@ -49,15 +50,11 @@ def _readable_file(path: str | os.PathLike[str] | None) -> Path | None:
 
 
 def resolve_node() -> str | None:
-    """Find a standalone Node executable (bundled first, then DSH fallback)."""
+    """Find a standalone Node executable (explicit env, bundled runtime, then PATH)."""
     candidates: list[str | os.PathLike[str] | None] = [
         os.environ.get("EU4_NODE"),
         ROOT / "runtime" / "node" / "node.exe",
         ROOT / "runtime" / "node" / "bin" / "node.exe",
-        Path.home() / ".dsh" / "dsh-runtimes" / "dsh-primary-runtime" / "dependencies" / "node" / "bin" / "node.exe",
-        (Path(os.environ["DSH_HOME"]) / "dsh-runtimes" / "dsh-primary-runtime" / "dependencies" / "node" / "bin" / "node.exe")
-        if os.environ.get("DSH_HOME")
-        else None,
     ]
     for candidate in candidates:
         file = _readable_file(candidate)
@@ -80,6 +77,10 @@ class CoalitionPoller(threading.Thread):
         save_path: str | None = None,
         timeout_s: float = 35.0,
         node_path: str | None = None,
+        game_dir: str | None = None,
+        user_dir: str | None = None,
+        log_event=None,
+        log_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         super().__init__(name="eu4-coalition-fetch", daemon=True)
         self.api_url = api_url
@@ -88,6 +89,10 @@ class CoalitionPoller(threading.Thread):
         self.save_path = save_path
         self.timeout_s = float(timeout_s)
         self.node_path = node_path
+        self.game_dir = game_dir
+        self.user_dir = user_dir
+        self.log_event = log_event
+        self.log_dir = Path(log_dir) if log_dir else resolve_log_dir(None)
         self._log = log
         self._stop = threading.Event()
         self._lock = threading.Lock()
@@ -97,6 +102,38 @@ class CoalitionPoller(threading.Thread):
         self._last_error_text = ""
         self._backend: subprocess.Popen | None = None
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _emit(self, level: str, event: str, message: str = "", **fields) -> None:
+        if self.log_event is not None:
+            try:
+                self.log_event(level, event, message, **fields)
+                return
+            except Exception:
+                pass
+        try:
+            self._log(message or event)
+        except Exception:
+            pass
+
+    def _poll_backend_exit(self) -> None:
+        backend = self._backend
+        if backend is None:
+            return
+        try:
+            returncode = backend.poll()
+        except Exception:
+            return
+        if returncode is None:
+            return
+        self._backend = None
+        self._emit(
+            "WARNING",
+            "poll.service_exited",
+            "coalition service process exited",
+            pid=getattr(backend, "pid", None),
+            returncode=returncode,
+            child_log=str(self.log_dir / "service.child.log"),
+        )
 
     # ------------------------------------------------------------------ state
     def snapshot(self) -> dict | None:
@@ -144,49 +181,106 @@ class CoalitionPoller(threading.Thread):
 
     # ---------------------------------------------------------------- backend
     def _start_backend(self) -> None:
-        if self._backend is not None or not self.autostart_backend or not _is_loopback(self.api_url):
+        if self._backend is not None:
+            self._poll_backend_exit()
+            if self._backend is not None:
+                return
+        if not self.autostart_backend or not _is_loopback(self.api_url):
             return
         if not SERVICE_SCRIPT.is_file():
-            self._log(f"coalition service script not found: {SERVICE_SCRIPT}")
+            self._emit(
+                "ERROR", "poll.service_script_missing",
+                f"coalition service script not found: {SERVICE_SCRIPT}",
+                path=str(SERVICE_SCRIPT),
+            )
             return
         node = self.node_path or resolve_node()
         if not node:
-            self._log("coalition service needs Node; set EU4_NODE or pass --node-path")
+            self._emit(
+                "ERROR", "poll.node_missing",
+                "coalition service needs Node; set EU4_NODE or pass --node-path",
+                node_path=self.node_path, log_dir=str(self.log_dir),
+            )
             return
         port = _url_port(self.api_url)
-        command = [node, str(SERVICE_SCRIPT), "--port", str(port), "--host", "127.0.0.1"]
+        command = [
+            node, str(SERVICE_SCRIPT), "--port", str(port), "--host", "127.0.0.1",
+            "--log-dir", str(self.log_dir),
+        ]
         if self.save_path:
             command += ["--save", str(self.save_path)]
+        if self.game_dir:
+            command += ["--game-dir", str(self.game_dir)]
+        if self.user_dir:
+            command += ["--user-dir", str(self.user_dir)]
         env = dict(os.environ)
+        env.setdefault("EU4_LOG_DIR", str(self.log_dir))
         bundled_python = ROOT / "runtime" / "python" / "python.exe"
         if bundled_python.is_file():
             env.setdefault("EU4_PYTHON", str(bundled_python))
         env.setdefault("PYTHONUTF8", "1")
+        child_log = self.log_dir / "service.child.log"
+        self._emit(
+            "INFO", "poll.service_starting", "starting coalition service",
+            node=node, port=port, log_dir=str(self.log_dir), child_log=str(child_log),
+            save=self.save_path, game_dir=self.game_dir, user_dir=self.user_dir,
+        )
+        handle = None
         try:
             creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
-            self._backend = subprocess.Popen(
-                command,
-                cwd=str(ROOT),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-                env=env,
+            try:
+                self.log_dir.mkdir(parents=True, exist_ok=True)
+                if child_log.exists() and child_log.stat().st_size >= DEFAULT_MAX_BYTES:
+                    rotate_file(child_log, DEFAULT_MAX_BYTES, 2)
+                handle = open(child_log, "ab")
+            except OSError as exc:
+                self._emit(
+                    "WARNING", "poll.child_log_unavailable",
+                    "could not open service child log", path=str(child_log),
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                handle = None
+            try:
+                self._backend = subprocess.Popen(
+                    command,
+                    cwd=str(ROOT),
+                    stdin=subprocess.DEVNULL,
+                    stdout=handle if handle is not None else subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT if handle is not None else subprocess.DEVNULL,
+                    creationflags=creationflags,
+                    env=env,
+                )
+            finally:
+                if handle is not None:
+                    handle.close()
+            self._emit(
+                "INFO", "poll.service_started",
+                f"started coalition service pid={self._backend.pid} port={port} node={node}",
+                pid=self._backend.pid, port=port, node=node, child_log=str(child_log),
             )
-            self._log(f"started coalition service pid={self._backend.pid} port={port} node={node}")
         except Exception as exc:  # pragma: no cover - depends on host environment
-            self._log(f"could not start coalition service: {exc}")
+            self._emit(
+                "ERROR", "poll.service_start_failed",
+                f"could not start coalition service: {exc}",
+                exc_type=type(exc).__name__, error=str(exc),
+            )
 
     # -------------------------------------------------------------------- loop
     def _set_error(self, error: dict | None, text: str = "") -> None:
         with self._lock:
             self._error = error
         if text and text != self._last_error_text:
-            self._log(text)
+            self._emit(
+                "WARNING", "poll.error", text,
+                kind=(error or {}).get("kind"),
+                status=(error or {}).get("status"),
+                code=(error or {}).get("code"),
+            )
         self._last_error_text = text
 
     def run(self) -> None:
         while not self._stop.is_set():
+            self._poll_backend_exit()
             try:
                 payload = self._fetch()
                 now = time.time()
@@ -199,7 +293,7 @@ class CoalitionPoller(threading.Thread):
                     self._error = None
                     self._last_success = now
                 if self._last_error_text:
-                    self._log("coalition snapshot refreshed")
+                    self._emit("INFO", "poll.recovered", "coalition snapshot refreshed", previous_error=self._last_error_text)
                 self._last_error_text = ""
             except _ServiceHttpError as exc:
                 code = exc.code
@@ -226,6 +320,7 @@ class CoalitionPoller(threading.Thread):
         backend = self._backend
         self._backend = None
         if backend is not None and backend.poll() is None:
+            self._emit("INFO", "poll.service_stopping", "stopping coalition service", pid=getattr(backend, "pid", None))
             try:
                 backend.terminate()
             except Exception:

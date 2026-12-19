@@ -23,12 +23,16 @@ import math
 import os
 import random
 import re
+from collections import OrderedDict
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+
+from .font_discovery import font_directories
 
 try:  # live palette when importable (the caller normally passes theme=LIGHT)
     from eu4overlay.theme import LIGHT as _LIVE_LIGHT
@@ -431,12 +435,8 @@ def _draw_sparkle(draw: ImageDraw.ImageDraw, cx: float, cy: float, R: float, col
     draw.polygon(_star_polygon(cx, cy, R * 0.46, inner=inner * 1.15), fill=_rgba((255, 255, 252), min(255, alpha)))
 
 
-def _blur_rgba(layer: Image.Image, sigma: float, normalize: bool = False) -> Image.Image:
-    if sigma <= 0.05:
-        return layer
-    out = layer.filter(ImageFilter.GaussianBlur(float(sigma)))
-    if not normalize:
-        return out
+def _normalise_rgba_float(out: Image.Image) -> Image.Image:
+    """Original float32 RGBA blur normalization (reference / fallback path)."""
     arr = np.asarray(out).astype(np.float32)
     a = arr[..., 3:4]
     rgb = np.where(a > 0.75, arr[..., :3] * (255.0 / np.maximum(a, 0.75)), arr[..., :3])
@@ -444,6 +444,61 @@ def _blur_rgba(layer: Image.Image, sigma: float, normalize: bool = False) -> Ima
     res[..., :3] = np.clip(rgb, 0, 255)
     res[..., 3] = arr[..., 3]
     return Image.fromarray(res.astype(np.uint8), "RGBA")
+
+
+def _build_rgba_norm_lut() -> np.ndarray:
+    """256x256 byte table exactly reproducing the float32 normalization above.
+
+    After GaussianBlur the RGBA layer is uint8, so alpha and each RGB channel
+    are exact integers 0..255.  For alpha >= 1 the legacy expression is
+    ``trunc(clip(float32(rgb) * float32(255 / max(float32(alpha), 0.75))))``;
+    for alpha == 0 the legacy ``np.where`` keeps rgb unchanged.  Building the
+    table with the same float32 operations makes the byte lookup bit-identical
+    while avoiding per-frame float32 full-canvas temporaries.
+    """
+    rgb = np.arange(256, dtype=np.float32)
+    scale = (255.0 / np.maximum(rgb, np.float32(0.75))).astype(np.float32)
+    lut = np.empty((256, 256), dtype=np.uint8)
+    lut[0, :] = np.arange(256, dtype=np.uint8)
+    for alpha in range(1, 256):
+        scaled = rgb * scale[alpha]
+        lut[alpha, :] = np.clip(scaled, np.float32(0.0), np.float32(255.0)).astype(np.uint8)
+    return lut
+
+
+_RGBA_NORM_LUT = _build_rgba_norm_lut()
+
+
+def _normalise_rgba_lut(out: Image.Image) -> Image.Image:
+    """Byte-exact table lookup for the legacy float32 normalization."""
+    raw = np.asarray(out)
+    if raw.ndim != 3 or raw.shape[2] != 4 or raw.dtype != np.uint8:
+        return _normalise_rgba_float(out)
+    h, w = raw.shape[:2]
+    res = np.empty((h, w, 4), dtype=np.uint8)
+    res[..., 3] = raw[..., 3]
+    alpha = raw[..., 3]
+    lut = _RGBA_NORM_LUT
+    for channel in range(3):
+        res[..., channel] = lut[alpha, raw[..., channel]]
+    return Image.fromarray(res, "RGBA")
+
+
+def _blur_rgba(layer: Image.Image, sigma: float, normalize: bool = False) -> Image.Image:
+    if sigma <= 0.05:
+        return layer
+    out = layer.filter(ImageFilter.GaussianBlur(float(sigma)))
+    if not normalize:
+        return out
+    # The LUT is valid only for the RGBA uint8 output of GaussianBlur.  Other
+    # modes keep the original code path (including its ValueError behaviour);
+    # an unexpected lookup failure also falls back to the reference formula.
+    if out.mode != "RGBA":
+        return _normalise_rgba_float(out)
+    try:
+        return _normalise_rgba_lut(out)
+    except Exception:
+        return _normalise_rgba_float(out)
 
 
 def _center_baseline(font: ImageFont.FreeTypeFont, cy: float) -> float:
@@ -469,7 +524,8 @@ def _ellipsize(font, text: str, max_w: float, tracking: float = 0.0) -> str:
 
 
 # --------------------------------------------------------------------------- fonts
-_FONT_DIR = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+_FONT_DIRS = font_directories()
+_FONT_DIR = _FONT_DIRS[0] if _FONT_DIRS else None
 _FONT_KINDS = {
     "title": (("bahnschrift.ttf", "Bold"), ("segoeuib.ttf", None), ("arialbd.ttf", None)),
     "sub": (("bahnschrift.ttf", "SemiBold"), ("seguisb.ttf", None), ("arial.ttf", None)),
@@ -497,19 +553,20 @@ def _has_cjk(text: str) -> bool:
 def _font(kind: str, px: int) -> ImageFont.FreeTypeFont:
     px = int(max(6, min(2400, int(round(px)))))
     for fname, var in _FONT_KINDS.get(kind, _FONT_KINDS["ui"]):
-        path = _FONT_DIR / fname
-        if not path.is_file():
-            continue
-        try:
-            font = ImageFont.truetype(str(path), px)
-        except Exception:
-            continue
-        if var:
+        for folder in _FONT_DIRS:
+            path = folder / fname
+            if not path.is_file():
+                continue
             try:
-                font.set_variation_by_name(var)
+                font = ImageFont.truetype(str(path), px)
             except Exception:
-                pass
-        return font
+                continue
+            if var:
+                try:
+                    font.set_variation_by_name(var)
+                except Exception:
+                    pass
+            return font
     try:
         return ImageFont.load_default(size=px)
     except Exception:
@@ -592,9 +649,11 @@ def flag_badge(tag: str, px: int, radius: float = 4.3, flags_dir=None) -> Image.
 
 
 def clear_caches() -> None:
-    """Clear font / flag caches (used by the benchmark for honest cold timings)."""
+    """Clear font / flag / whole-image / static-base caches (honest cold state)."""
     _font.cache_clear()
     _cached_flag_badge.cache_clear()
+    _render_world_ranking_cached.cache_clear()
+    _reset_static_base_cache()
 
 
 # --------------------------------------------------------------------------- background
@@ -730,6 +789,156 @@ def _draw_compass(canvas: Image.Image, draw: ImageDraw.ImageDraw, cx: float, cy:
     draw.arc(box, 22, 102, fill="#6B4A1D", width=max(1, int(round(0.8 * U))))
     # welcome sparkle on the ring (north-east)
     _draw_sparkle(draw, cx + R * 0.80, cy - R * 0.95, 2.85 * U, (255, 247, 222), 245, inner=0.15)
+
+
+# --------------------------------------------------------------------------- static base cache (OPT-10)
+# The first paint stages -- background, header shadow, lacquer band/title,
+# rail shadows, plates and tracks -- depend only on layout, theme and each
+# row's rank / palette / row_top.  They never read values, frac, tag, name,
+# scope or flags_dir.  That composited RGB canvas is memoised in a bounded LRU
+# (one entry).  paint() always draws the dynamic stages on a `.copy()`; the
+# cached object is never handed out or mutated.  Single-thread renderer: like
+# the rest of _Painter, cache access belongs on the Tk/main render thread.
+_STATIC_BASE_CACHE_VERSION = "static-base-v1"
+_STATIC_BASE_CACHE_MAXSIZE = 1
+_static_base_cache: "OrderedDict[tuple, Image.Image]" = OrderedDict()
+_static_base_hits = 0
+_static_base_misses = 0
+_static_base_evictions = 0
+
+
+def _header_shadow_strip_height(H: int, U: float) -> int:
+    """Height of the top strip whose blur equals the full-canvas header shadow."""
+    sigma = 3.0 * U
+    shape_bottom = (HEADER_BOX[3] + 3.2) * U
+    return min(int(H), int(math.ceil(shape_bottom + 7.0 * sigma)) + 8)
+
+
+def _paint_header_shadow(canvas: Image.Image, U: float, W: int, H: int) -> None:
+    """Blur only the top strip (OPT-10c); byte-identical to the legacy full layer."""
+    sigma = 3.0 * U
+    strip_h = _header_shadow_strip_height(H, U)
+    pre = Image.new("RGBA", (W, strip_h), (0, 0, 0, 0))
+    ImageDraw.Draw(pre).rounded_rectangle(
+        [HEADER_BOX[0] * U, (HEADER_BOX[1] + 3.2) * U, HEADER_BOX[2] * U, (HEADER_BOX[3] + 3.2) * U],
+        radius=15.0 * U, fill=(16, 34, 78, 82),
+    )
+    pre = pre.filter(ImageFilter.GaussianBlur(sigma))
+    canvas.paste(pre, (0, 0), pre)
+
+
+def _palette_base_atom(pal) -> tuple:
+    """Palette identity used by the static base key (rank is also in the key)."""
+    return (str(pal.get("name") or ""), pal.get("hue"), pal.get("sheen"), pal.get("sat"))
+
+
+def _static_base_hook_stamp() -> tuple:
+    """Live identities of the helpers that paint the static stages.
+
+    The base memo deliberately lives across new values, but a test (or tool)
+    that swaps an internal static painter, e.g. mock.patch.object(wc,
+    "_make_background", ...) or wc._Painter._draw_header, must not silently
+    receive a stale pre-patch base.  Function objects are hashable and keep
+    their own identity alive; this is not a view/model identity key.
+    """
+    return (
+        _make_background, _grad_round_rect, _gradient_image, _rounded_mask,
+        _draw_compass, _draw_sparkle, _paste_gradient_text, _gradient_text_layer,
+        _font, _text_extent, _star_polygon, _palette_for, _rgb, _rgba,
+        _header_shadow_strip_height, _paint_header_shadow,
+        _Painter._draw_header, _Painter._draw_subtitle, _Painter._tracked,
+        _Painter._draw_plate, _Painter._draw_track,
+    )
+
+
+def _static_base_key(p) -> tuple:
+    """Content/layout key for the static base; deliberately excludes data."""
+    return (
+        _STATIC_BASE_CACHE_VERSION,
+        _static_base_hook_stamp(),
+        int(p.width), int(p.S), int(p.Wd), int(p.Hd), float(p.base_h),
+        bool(p.show_header), float(p.rows_top),
+        _theme_key(p.theme), len(p.items),
+        tuple((int(it["rank"]), _palette_base_atom(it["pal"]), float(it["row_top"])) for it in p.items),
+    )
+
+
+def _build_static_base(p) -> Image.Image:
+    """Paint the static base stages on p.canvas and return that RGB canvas."""
+    U = p.U
+    W, H = p.Wd, p.Hd
+    p.canvas = _make_background(W, H, U, p.theme)
+    c = p.canvas
+    p.d = ImageDraw.Draw(c)
+
+    if p.show_header:
+        # Soft shadow under the lacquer band (OPT-10c): blur only the top
+        # strip with 7*sigma of empty padding below the shadow shape.  The
+        # untouched remainder is zero-alpha in the legacy full-canvas layer
+        # too; _header_shadow_strip_height clamps to H for tiny canvases.
+        _paint_header_shadow(c, U, W, H)
+        # Midnight star-chart band, compass, gradient title and subtitle.
+        p._draw_header()
+
+    # Soft shadows of the porcelain-glass rails.
+    ps = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(ps)
+    for it in p.items:
+        top = it["row_top"] * U
+        sd.rounded_rectangle(
+            [ROW_X * U + 0.4 * U, top + 2.05 * U, (ROW_X + ROW_W) * U - 0.4 * U, top + (PLATE_H + 2.05) * U],
+            radius=13.2 * U, fill=(25, 51, 104, 42),
+        )
+    ps = ps.filter(ImageFilter.GaussianBlur(2.35 * U))
+    c.paste(ps, (0, 0), ps)
+
+    # Porcelain rails and their recessed tracks.
+    for it in p.items:
+        p._draw_plate(it)
+    for it in p.items:
+        p._draw_track(it)
+    return c
+
+
+def _static_base_cache_acquire(p) -> Image.Image:
+    """Return the pristine cached base for p's static inputs, building it on miss."""
+    global _static_base_hits, _static_base_misses, _static_base_evictions
+    key = _static_base_key(p)
+    base = _static_base_cache.get(key)
+    if base is not None:
+        _static_base_cache.move_to_end(key)
+        _static_base_hits += 1
+        return base
+    _static_base_misses += 1
+    base = _build_static_base(p)
+    if _STATIC_BASE_CACHE_MAXSIZE > 0:
+        if key in _static_base_cache:
+            del _static_base_cache[key]
+        while len(_static_base_cache) >= _STATIC_BASE_CACHE_MAXSIZE:
+            _static_base_cache.popitem(last=False)
+            _static_base_evictions += 1
+        _static_base_cache[key] = base
+    return base
+
+
+def _static_base_cache_info():
+    """Internal stats mirroring functools.cache_info() field names (for tests/diagnostics)."""
+    return SimpleNamespace(
+        hits=_static_base_hits,
+        misses=_static_base_misses,
+        evictions=_static_base_evictions,
+        maxsize=_STATIC_BASE_CACHE_MAXSIZE,
+        currsize=len(_static_base_cache),
+    )
+
+
+def _reset_static_base_cache() -> None:
+    """Drop the static base memo and reset its counters (called by clear_caches)."""
+    global _static_base_hits, _static_base_misses, _static_base_evictions
+    _static_base_cache.clear()
+    _static_base_hits = 0
+    _static_base_misses = 0
+    _static_base_evictions = 0
 
 
 # --------------------------------------------------------------------------- painter
@@ -1297,46 +1506,17 @@ class _Painter:
 
     # ---- master paint ----------------------------------------------------------
     def paint(self) -> Image.Image:
-        U, c = self.U, self.canvas
+        U = self.U
         W, H = self.Wd, self.Hd
         self._build_items()
-        self.canvas = _make_background(W, H, U, self.theme)
-        c = self.canvas
+        # Steps 1-5 (background, header shadow, header band, rail shadows,
+        # plates, tracks) are layout-only and come from the bounded static
+        # base memo.  The cached canvas is immutable by convention: every
+        # paint continues on its own copy.
+        base = _static_base_cache_acquire(self)
+        c = base.copy()
+        self.canvas = c
         self.d = ImageDraw.Draw(c)
-
-        # 1) soft shadow under the lacquer band
-        if self.show_header:
-            pre = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            ImageDraw.Draw(pre).rounded_rectangle(
-                [HEADER_BOX[0] * U, (HEADER_BOX[1] + 3.2) * U, HEADER_BOX[2] * U, (HEADER_BOX[3] + 3.2) * U],
-                radius=15.0 * U, fill=(16, 34, 78, 82),
-            )
-            pre = pre.filter(ImageFilter.GaussianBlur(3.0 * U))
-            c.paste(pre, (0, 0), pre)
-
-        # 2) midnight star-chart band
-        if self.show_header:
-            self._draw_header()
-
-        # 3) soft shadows of the porcelain-glass rails
-        ps = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        sd = ImageDraw.Draw(ps)
-        for it in self.items:
-            top = it["row_top"] * U
-            sd.rounded_rectangle(
-                [ROW_X * U + 0.4 * U, top + 2.05 * U, (ROW_X + ROW_W) * U - 0.4 * U, top + (PLATE_H + 2.05) * U],
-                radius=13.2 * U, fill=(25, 51, 104, 42),
-            )
-        ps = ps.filter(ImageFilter.GaussianBlur(2.35 * U))
-        c.paste(ps, (0, 0), ps)
-
-        # 4) rails
-        for it in self.items:
-            self._draw_plate(it)
-
-        # 5) recessed glass tracks
-        for it in self.items:
-            self._draw_track(it)
 
         # 6) coloured aura (pills / coins / flag pins / sparkles)
         halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -1412,6 +1592,128 @@ def _render_empty(width: int, theme: Mapping, supersample: int = SS) -> Image.Im
 
 
 # --------------------------------------------------------------------------- public API
+def _key_atom(value, _depth: int = 0):
+    """Hashable, type-tagged representation of one arbitrary cache-key input.
+
+    The whole rendered image is cached, so the key must distinguish every
+    value that can change a pixel (including bool vs int, NaN, mappings and
+    nested containers).  Objects that cannot be walked fall back to a typed
+    ``repr`` (always safe, merely less likely to hit).
+    """
+    if value is None:
+        return ("none",)
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, int):
+        return ("int", value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return ("float", "nan")
+        if math.isinf(value):
+            return ("float", "inf" if value > 0 else "-inf")
+        return ("float", value)
+    if isinstance(value, str):
+        return ("str", value)
+    if isinstance(value, (bytes, bytearray)):
+        return ("bytes", bytes(value))
+    if _depth >= 8:
+        return ("repr", type(value).__name__, repr(value))
+    if isinstance(value, Mapping):
+        items = [(_key_atom(k, _depth + 1), _key_atom(v, _depth + 1)) for k, v in value.items()]
+        items.sort(key=repr)
+        return ("map", tuple(items))
+    if isinstance(value, (list, tuple)):
+        return ("list" if isinstance(value, list) else "tuple",
+                tuple(_key_atom(item, _depth + 1) for item in value))
+    if isinstance(value, (set, frozenset)):
+        items = [_key_atom(item, _depth + 1) for item in value]
+        items.sort(key=repr)
+        return ("set", tuple(items))
+    return ("repr", type(value).__name__, repr(value))
+
+
+def _theme_key(theme: Mapping):
+    items = [(_key_atom(k), _key_atom(v)) for k, v in theme.items()]
+    items.sort(key=repr)
+    return tuple(items)
+
+
+def _world_row_key(row: Mapping):
+    """Every field of a row mapping, type-tagged; extra keys only cost misses."""
+    items = [(_key_atom(k), _key_atom(v)) for k, v in row.items()]
+    items.sort(key=repr)
+    return tuple(items)
+
+
+class _WorldRenderInput:
+    """Hashable cache handle whose equality is the full picture key.
+
+    ``lru_cache`` compares/hashes this object by :attr:`key`; on a miss the
+    cached worker reads the exact normalized render inputs kept on the
+    instance.  On a hit the freshly built duplicate is simply discarded.
+    """
+
+    __slots__ = ("key", "width", "theme", "rows", "scope", "flags_dir",
+                 "supersample", "show_header", "_hash")
+
+    def __init__(self, key, *, width, theme, rows, scope, flags_dir,
+                 supersample, show_header):
+        self.key = key
+        self.width = width
+        self.theme = theme
+        self.rows = rows
+        self.scope = scope
+        self.flags_dir = flags_dir
+        self.supersample = supersample
+        self.show_header = show_header
+        self._hash = hash(key)
+
+    def __hash__(self):
+        return self._hash
+
+    def __eq__(self, other):
+        if isinstance(other, _WorldRenderInput):
+            return self.key == other.key
+        return NotImplemented
+
+
+@lru_cache(maxsize=4)
+def _render_world_ranking_cached(bundle: _WorldRenderInput) -> Image.Image:
+    """Bounded whole-image cache body; callers always receive ``.copy()``."""
+    if not bundle.rows:
+        return _render_empty(bundle.width, bundle.theme, bundle.supersample)
+    view = {"rows": bundle.rows, "scope": bundle.scope}
+    painter = _Painter(
+        view, bundle.width, bundle.theme, flags_dir=bundle.flags_dir,
+        supersample=bundle.supersample, show_header=bundle.show_header,
+    )
+    return painter.paint()
+
+
+def _world_render_key(width_i, theme, flags_dir, supersample, show_header, scope, rows):
+    if flags_dir is None:
+        flags_key = "__auto__"
+    else:
+        try:
+            flags_key = str(Path(flags_dir))
+        except Exception:
+            flags_key = ("invalid-dir", type(flags_dir).__name__, repr(flags_dir))
+    try:
+        header_key = bool(show_header)
+    except Exception:
+        header_key = ("bool-error", type(show_header).__name__, repr(show_header))
+    return (
+        "world-ranking-v1",
+        _key_atom(width_i),
+        _theme_key(theme),
+        flags_key,
+        _key_atom(supersample),
+        header_key,
+        scope,
+        tuple(_world_row_key(row) for row in rows),
+    )
+
+
 def render_world_ranking(view, width: float = 614, theme: Mapping = LIGHT, *, flags_dir=None,
                          supersample: int = SS, show_header: bool = True) -> Image.Image:
     """Render the page-3 world top-10 as a 3D celestial leaderboard.
@@ -1439,18 +1741,23 @@ def render_world_ranking(view, width: float = 614, theme: Mapping = LIGHT, *, fl
     PIL.Image.Image (RGB)
     """
     view = view or {}
+    supplied_theme = theme
     theme = dict(LIGHT)
-    theme.update(theme if isinstance(theme, Mapping) else {})
+    theme.update(supplied_theme if isinstance(supplied_theme, Mapping) else {})
     try:
         width_i = int(max(120, round(width)))
     except (TypeError, ValueError):
         width_i = 614
     rows = [r for r in (view.get("rows") or []) if isinstance(r, Mapping)] if isinstance(view, Mapping) else []
-    if not rows:
-        return _render_empty(width_i, theme, supersample)
-    painter = _Painter(view, width_i, theme, flags_dir=flags_dir, supersample=supersample,
-                       show_header=show_header)
-    return painter.paint()
+    scope = _normalize_world_scope(view.get("scope")) if isinstance(view, Mapping) else WORLD_SCOPE_PLAYER
+    key = _world_render_key(width_i, theme, flags_dir, supersample, show_header, scope, rows)
+    bundle = _WorldRenderInput(
+        key, width=width_i, theme=theme, rows=rows, scope=scope, flags_dir=flags_dir,
+        supersample=supersample, show_header=show_header,
+    )
+    # The LRU stores the internal image; always hand out a defensive copy so
+    # a caller drawing on / mutating the result can never poison the cache.
+    return _render_world_ranking_cached(bundle).copy()
 
 
 def logical_height(row_count: int, show_header: bool = True, width: float = 614) -> int:

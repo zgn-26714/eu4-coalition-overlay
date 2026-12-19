@@ -1,22 +1,19 @@
 import { execFile } from 'node:child_process'
-import { access, readdir, stat } from 'node:fs/promises'
-import { constants as fsConstants } from 'node:fs'
-import { homedir } from 'node:os'
+import { readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 import { analyzeDecodedSave } from './analyze.js'
 import {
-  defaultUserDirectory,
   loadChineseCountryNames,
   loadCountryNames,
   loadEnglishCountryNames,
   readEnabledMods,
 } from './localisation.js'
+import { discoverGameDirectories, discoverSaveFiles } from './path-discovery.js'
 
 export {
-  defaultUserDirectory,
   loadChineseCountryNames,
   loadCountryNames,
   loadEnglishCountryNames,
@@ -26,25 +23,6 @@ export {
 const execFileAsync = promisify(execFile)
 
 export const RAKALY_PATH = fileURLToPath(new URL('../bin/rakaly.exe', import.meta.url))
-export const DEFAULT_SAVE_NAME = 'mohan_mode.eu4'
-export const DEFAULT_GAME_DIRS = [
-  'D:\\program\\steamapps\\common\\Europa Universalis IV',
-  'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Europa Universalis IV',
-  'C:\\Program Files\\Steam\\steamapps\\common\\Europa Universalis IV',
-]
-
-async function exists(filePath) {
-  try {
-    await access(filePath, fsConstants.F_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
-export function defaultSaveDirectory() {
-  return path.join(homedir(), 'Documents', 'Paradox Interactive', 'Europa Universalis IV', 'save games')
-}
 
 async function newestSaveIn(directory) {
   let entries
@@ -71,36 +49,61 @@ async function newestSaveIn(directory) {
 
 /**
  * Resolve the EU4 save without writing to the game directory.
- * Order: explicit config path -> EU4_SAVE -> known current save -> newest .eu4.
+ * Order: explicit config path -> EU4_SAVE -> newest .eu4 found automatically
+ * in the user's real Documents save folder(s) and Steam Cloud mirrors.
  */
 export async function resolveSavePath(config = {}) {
   const configured = config.savePath || process.env.EU4_SAVE
+  const discoveryLog = config?.logging?.discovery ?? null
   if (configured) {
     const absolute = path.resolve(String(configured))
     const info = await stat(absolute)
     if (info.isDirectory()) {
       const newest = await newestSaveIn(absolute)
-      if (newest) return newest
+      if (newest) {
+        discoveryLog?.info?.('saves.explicit', { path: newest, source: 'save-dir' })
+        return newest
+      }
+      discoveryLog?.warn?.('saves.explicit_dir_empty', { directory: absolute })
       throw new Error(`存档目录中没有 .eu4 文件：${absolute}`)
     }
+    discoveryLog?.info?.('saves.explicit', { path: absolute, source: 'save-file' })
     return absolute
   }
-  const saveDirectory = defaultSaveDirectory()
-  const preferred = path.join(saveDirectory, DEFAULT_SAVE_NAME)
-  if (await exists(preferred)) return preferred
-  const newest = await newestSaveIn(saveDirectory)
-  if (newest) return newest
-  throw new Error(`未找到存档：${saveDirectory}`)
+  const saves = await discoverSaveFiles({ userDir: config.userDir ?? null, logger: discoveryLog })
+  if (saves.length > 0) return saves[0].path
+  discoveryLog?.error?.('saves.resolve_failed', {
+    reason: 'no .eu4 files found in automatic candidate directories',
+    explicitUserDir: config.userDir ?? process.env.EU4_USER_DIR ?? null,
+  })
+  throw new Error('未找到存档：已自动搜索当前用户的 Documents 存档目录与 Steam 云存档目录')
 }
 
 export async function resolveGameDir(config = {}) {
-  const candidates = [
-    config.gameDir || process.env.EU4_GAME_DIR,
-    ...DEFAULT_GAME_DIRS,
-  ].filter(Boolean)
-  for (const candidate of candidates) {
-    if (await exists(path.join(candidate, 'common', 'defines.lua'))) return candidate
+  const explicit = config.gameDir || process.env.EU4_GAME_DIR
+  const discoveryLog = config?.logging?.discovery ?? null
+  if (explicit) {
+    const candidate = path.resolve(String(explicit))
+    try {
+      if ((await stat(path.join(candidate, 'common', 'defines.lua'))).isFile()) {
+        discoveryLog?.info?.('games.explicit', { path: candidate })
+        return candidate
+      }
+      discoveryLog?.warn?.('games.explicit_invalid', { path: candidate, missing: 'common/defines.lua' })
+    } catch (error) {
+      // An invalid explicit override falls through to Steam auto-discovery.
+      discoveryLog?.warn?.('games.explicit_invalid', { path: candidate, missing: 'common/defines.lua', error: error?.code || String(error) })
+    }
   }
+  const found = await discoverGameDirectories({ logger: discoveryLog })
+  if (found[0]) {
+    discoveryLog?.info?.('games.selected', { path: found[0], source: 'steam-auto-discovery' })
+    return found[0]
+  }
+  discoveryLog?.warn?.('games.not_found', {
+    explicit: explicit ? path.resolve(String(explicit)) : null,
+    searched: 'Steam registry/conventional roots and libraryfolders.vdf',
+  })
   return null
 }
 
@@ -145,7 +148,9 @@ export class CoalitionSaveService {
   async namesFor(gameDir, config = {}) {
     const key = `${gameDir ?? ''}\u0000${config?.userDir ?? process.env.EU4_USER_DIR ?? ''}`
     if (!this.namesCache.has(key)) {
-      const options = config?.userDir ? { userDir: config.userDir } : {}
+      const options = {}
+      if (config?.userDir) options.userDir = config.userDir
+      if (config?.logging?.discovery) options.logger = config.logging.discovery
       this.namesCache.set(key, loadCountryNames(gameDir, options))
     }
     return this.namesCache.get(key)
@@ -226,7 +231,11 @@ export class CoalitionSaveService {
               pid: runtime.pid,
               warnings: runtime.warnings ?? [],
             }
-          : { available: false, error: runtimeError ? 'RUNTIME_UNAVAILABLE' : 'RUNTIME_UNAVAILABLE' }
+          : {
+              available: false,
+              error: 'RUNTIME_UNAVAILABLE',
+              ...(runtimeError ? { detail: runtimeError } : {}),
+            }
       }
       snapshot.source = {
         saveFile: path.basename(savePath),

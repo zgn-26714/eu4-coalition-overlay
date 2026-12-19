@@ -18,6 +18,8 @@ import { readFile } from 'node:fs/promises'
 
 import { MODEL_VERSION } from './lib/analyze.js'
 import { CoalitionEngine, classifySaveError } from './lib/engine.js'
+import { createServiceLoggers } from './lib/logger.js'
+import { collectPathSummary } from './lib/path-discovery.js'
 import { captureRuntime } from './lib/runtime-source.js'
 import { isEu4Running } from './lib/game-process.js'
 
@@ -35,13 +37,17 @@ Usage: node eu4coalition/service.mjs [options]
 
   --port <n>               listen port on 127.0.0.1 (default 8768; env EU4_COALITION_PORT; 0 = ephemeral)
   --host 127.0.0.1         loopback host only (127.0.0.1 or localhost)
-  --save <file-or-dir>     save file or directory (default: env EU4_SAVE, else mohan_mode.eu4, else newest .eu4)
+  --save <file-or-dir>     save file or directory (default: env EU4_SAVE, else newest .eu4 found in Documents / Steam Cloud)
+  --game-dir <dir>         EU4 installation directory (also env EU4_GAME_DIR; default: auto-discover via Steam)
+  --user-dir <dir>         EU4 user-data directory (also env EU4_USER_DIR; default: auto-discover Documents)
+  --log-dir <dir>          local log folder (also env EU4_LOG_DIR; default: LOCALAPPDATA/EU4CoalitionOverlay/logs)
   --runtime-ms <ms>        runtime refresh interval (default 5000; 0 disables runtime entirely)
   --no-runtime             force save-only analysis (never start the runtime bridge)
   --runtime-python <path>  Python interpreter for the runtime bridge (also env EU4_PYTHON)
   --poll-ms <ms>           save stat polling interval (default 1000; 0 disables polling)
   --idle-exit-ms <ms>      exit after this long without HTTP requests (default 45000; 0 disables)
   --once                   decode once, print the snapshot JSON to stdout and exit (no server)
+  --diagnose               print automatic path-discovery report JSON and exit (no service)
   --runtime-fixture <json> TEST ONLY: use this JSON as the captureRuntime result
   -h, --help               show this help
 
@@ -57,12 +63,16 @@ export function parseArgs(argv = []) {
     port: undefined,
     host: DEFAULT_HOST,
     save: undefined,
+    gameDir: undefined,
+    userDir: undefined,
+    logDir: undefined,
     runtimeMs: DEFAULT_RUNTIME_MS,
     noRuntime: false,
     runtimePython: undefined,
     pollMs: DEFAULT_POLL_MS,
     idleExitMs: DEFAULT_IDLE_EXIT_MS,
     once: false,
+    diagnose: false,
     runtimeFixture: undefined,
     help: false,
   }
@@ -79,6 +89,7 @@ export function parseArgs(argv = []) {
     if (arg === '-h' || arg === '--help') { out.help = true; continue }
     if (arg === '--no-runtime') { out.noRuntime = true; continue }
     if (arg === '--once') { out.once = true; continue }
+    if (arg === '--diagnose') { out.diagnose = true; continue }
     if (!arg.startsWith('--')) throw new Error(`unexpected argument: ${arg}`)
     let name = arg
     let value
@@ -94,6 +105,9 @@ export function parseArgs(argv = []) {
       case '--port': out.port = intOption(name, value); break
       case '--host': out.host = value; break
       case '--save': out.save = value; break
+      case '--game-dir': out.gameDir = value; break
+      case '--user-dir': out.userDir = value; break
+      case '--log-dir': out.logDir = value; break
       case '--runtime-ms': out.runtimeMs = intOption(name, value); break
       case '--runtime-python': out.runtimePython = value; break
       case '--poll-ms': out.pollMs = intOption(name, value); break
@@ -126,7 +140,11 @@ export function resolvePortOverride(env = process.env) {
 export function buildEngine(options = {}) {
   const config = {}
   if (options.save !== undefined) config.savePath = options.save
+  if (options.gameDir !== undefined) config.gameDir = options.gameDir
+  if (options.userDir !== undefined) config.userDir = options.userDir
   if (options.runtimePython !== undefined) config.runtimePython = options.runtimePython
+  const loggers = options.loggers ?? null
+  if (loggers) config.logging = loggers
   const runtimeFixture = options.runtimeFixture ?? null
   const noRuntime = options.noRuntime === true
   const runtimeMs = noRuntime ? 0 : (options.runtimeMs ?? DEFAULT_RUNTIME_MS)
@@ -134,6 +152,9 @@ export function buildEngine(options = {}) {
   const getRuntime = runtimeOff || runtimeFixture !== null
     ? null
     : (input) => captureRuntime({ config, ...input })
+  const log = options.log ?? (loggers ? (line) => loggers.service.info('engine', { message: line }) : (() => {}))
+  const errorLog = options.errorLog ?? (loggers ? (line) => loggers.service.error('engine.error', { message: line }) : log)
+  const runtimeLog = options.runtimeLog ?? (loggers ? (line) => loggers.runtime.info('runtime.state', { message: line }) : log)
 
   const engine = new CoalitionEngine({
     getConfig: () => config,
@@ -146,7 +167,9 @@ export function buildEngine(options = {}) {
     resolveSavePath: options.resolveSavePath,
     resolveGameDir: options.resolveGameDir,
     loadCountryNames: options.loadCountryNames,
-    log: options.log ?? (() => {}),
+    log,
+    errorLog,
+    runtimeLog,
   })
   return { engine, config }
 }
@@ -187,10 +210,35 @@ export async function startCoalitionService(options = {}) {
   if (host !== '127.0.0.1' && host !== 'localhost') throw new Error('only loopback listening is allowed (127.0.0.1)')
   const bindHost = DEFAULT_HOST
   const idleExitMs = options.idleExitMs ?? DEFAULT_IDLE_EXIT_MS
-  const log = options.log ?? ((line) => console.log(`[eu4-coalition] ${line}`))
-  const errorLog = options.errorLog ?? ((line) => console.error(`[eu4-coalition] ${line}`))
+  const loggers = options.loggers ?? createServiceLoggers({
+    dir: options.logDir ?? null,
+    mirror: options.mirrorConsole ?? 'console',
+  })
+  const serviceLog = loggers.service
+  const log = options.log ?? ((line) => serviceLog.info('engine', { message: line }))
+  const errorLog = options.errorLog ?? ((line) => serviceLog.error('engine.error', { message: line }))
+  serviceLog.info('service.starting', {
+    pid: process.pid,
+    port,
+    host: bindHost,
+    save: options.save ?? null,
+    gameDir: options.gameDir ?? null,
+    userDir: options.userDir ?? null,
+    runtimeMs: options.noRuntime ? 0 : (options.runtimeMs ?? DEFAULT_RUNTIME_MS),
+    pollMs: options.pollMs ?? DEFAULT_POLL_MS,
+    idleExitMs,
+    runtimeFixture: options.runtimeFixture ? true : false,
+    logDir: loggers.dir,
+  })
 
-  const { engine } = buildEngine({ ...options, log })
+  const { engine } = buildEngine({ ...options, log, errorLog, loggers })
+  try {
+    await collectPathSummary({ logger: loggers.discovery, userDir: options.userDir ?? null })
+  } catch (error) {
+    loggers.discovery.error('discovery.report_failed', {
+      message: error instanceof Error ? error.message : String(error),
+    })
+  }
 
   let lastActivity = Date.now()
   let inFlightHttp = 0
@@ -206,7 +254,7 @@ export async function startCoalitionService(options = {}) {
       inFlightHttp -= 1
       lastActivity = Date.now()
     })
-    handleRequest(req, res, engine)
+    handleRequest(req, res, engine, serviceLog)
       .catch((error) => {
         errorLog(`request failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
         if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'INTERNAL_ERROR', modelVersion: MODEL_VERSION })
@@ -217,6 +265,7 @@ export async function startCoalitionService(options = {}) {
   async function close(reason = 'manual') {
     if (closing) return closing
     closing = (async () => {
+      serviceLog.info('service.stopping', { reason })
       if (idleTimer) clearInterval(idleTimer)
       idleTimer = null
       engine.stop()
@@ -229,6 +278,7 @@ export async function startCoalitionService(options = {}) {
         if (typeof guard.unref === 'function') guard.unref()
       })
       resolveClosed({ reason })
+      serviceLog.info('service.closed', { reason })
       if (typeof options.onClose === 'function') {
         try { options.onClose(reason) } catch { /* ignore */ }
       }
@@ -244,11 +294,22 @@ export async function startCoalitionService(options = {}) {
     try { server.listen(port, bindHost) } catch (error) { server.off('error', onError); server.off('listening', onListening); reject(error) }
   }).catch((error) => {
     engine.stop()
+    serviceLog.error('service.listen_failed', {
+      port,
+      code: error?.code ?? null,
+      message: error instanceof Error ? error.message : String(error),
+    })
     throw error
   })
 
   const address = server.address()
   const actualPort = typeof address === 'object' && address ? address.port : port
+
+  serviceLog.info('service.listening', {
+    url: `http://${bindHost}:${actualPort}`,
+    pid: process.pid,
+    version: SERVICE_VERSION,
+  })
 
   // First read starts immediately; the server is already listening.
   engine.start()
@@ -273,10 +334,11 @@ export async function startCoalitionService(options = {}) {
     url: `http://${bindHost}:${actualPort}`,
     closed,
     close,
+    loggers,
   }
 }
 
-async function handleRequest(req, res, engine) {
+async function handleRequest(req, res, engine, serviceLog = null) {
   const method = req.method ?? 'GET'
   if (method !== 'GET') {
     sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', modelVersion: MODEL_VERSION }, { Allow: 'GET' })
@@ -299,7 +361,13 @@ async function handleRequest(req, res, engine) {
       const snapshot = await engine.getSnapshot(force)
       sendJson(res, 200, snapshot)
     } catch (error) {
-      sendJson(res, 503, { ok: false, error: classifySaveError(error), modelVersion: MODEL_VERSION })
+      const code = classifySaveError(error)
+      serviceLog?.error?.('snapshot.unavailable', {
+        code,
+        force,
+        message: error instanceof Error ? error.message : String(error),
+      })
+      sendJson(res, 503, { ok: false, error: code, modelVersion: MODEL_VERSION })
     }
     return
   }
@@ -308,12 +376,34 @@ async function handleRequest(req, res, engine) {
 
 /** --once: decode once, print the snapshot to stdout, exit. */
 export async function runOnce(options = {}) {
-  const { engine } = buildEngine({ ...options, log: options.log ?? ((line) => console.error(`[eu4-coalition] ${line}`)) })
+  const loggers = options.loggers ?? createServiceLoggers({ dir: options.logDir ?? null, mirror: null })
+  const serviceLog = loggers.service
+  serviceLog.info('once.starting', {
+    pid: process.pid,
+    save: options.save ?? null,
+    gameDir: options.gameDir ?? null,
+    userDir: options.userDir ?? null,
+    logDir: loggers.dir,
+  })
+  if (!options.resolveSavePath) {
+    try {
+      await collectPathSummary({ logger: loggers.discovery, userDir: options.userDir ?? null })
+    } catch (error) {
+      loggers.discovery.error('discovery.report_failed', {
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+  const { engine } = buildEngine({ ...options, loggers })
   engine.start()
   try {
     const snapshot = await engine.getSnapshot(false)
+    serviceLog.info('once.complete', { date: snapshot.game?.date ?? null, player: snapshot.player?.tag ?? null })
     process.stdout.write(`${JSON.stringify(snapshot)}\n`)
     return snapshot
+  } catch (error) {
+    serviceLog.error('once.failed', { message: error instanceof Error ? error.message : String(error) })
+    throw error
   } finally {
     engine.stop()
   }
@@ -332,12 +422,25 @@ async function main() {
     console.log(USAGE)
     return
   }
+  if (args.diagnose) {
+    try {
+      const report = await collectPathSummary({ userDir: args.userDir ?? null })
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
+      process.exit(0)
+    } catch (error) {
+      console.error(`[eu4-coalition] diagnose failed: ${error instanceof Error ? error.message : String(error)}`)
+      process.exit(1)
+    }
+  }
+  const loggers = createServiceLoggers({ dir: args.logDir ?? null, mirror: null })
+  const serviceLog = loggers.service
   const port = args.port ?? resolvePortOverride(process.env) ?? DEFAULT_PORT
   let runtimeFixture = null
   if (args.runtimeFixture !== undefined) {
     try {
       runtimeFixture = await loadRuntimeFixture(args.runtimeFixture)
     } catch (error) {
+      serviceLog.error('service.fixture_load_failed', { path: args.runtimeFixture, message: error.message })
       console.error(`[eu4-coalition] cannot load --runtime-fixture: ${error.message}`)
       process.exit(2)
     }
@@ -345,9 +448,10 @@ async function main() {
 
   if (args.once) {
     try {
-      await runOnce({ ...args, port, runtimeFixture })
+      await runOnce({ ...args, port, runtimeFixture, loggers })
       process.exit(0)
     } catch (error) {
+      serviceLog.error('service.once_failed', { message: error instanceof Error ? error.message : String(error) })
       console.error(`[eu4-coalition] ${error.message}`)
       process.exit(1)
     }
@@ -355,9 +459,14 @@ async function main() {
 
   let service
   try {
-    service = await startCoalitionService({ ...args, port, runtimeFixture })
+    service = await startCoalitionService({ ...args, port, runtimeFixture, loggers })
   } catch (error) {
     const hint = error && error.code === 'EADDRINUSE' ? ` (port ${port} is already in use)` : ''
+    serviceLog.error('service.start_failed', {
+      message: error instanceof Error ? error.message : String(error),
+      code: error?.code ?? null,
+      hint,
+    })
     console.error(`[eu4-coalition] failed to start: ${error.message}${hint}`)
     process.exit(1)
   }
@@ -372,7 +481,10 @@ async function main() {
   process.on('SIGBREAK', onSignal)
 
   const { reason } = await service.closed
-  if (reason === 'idle') console.log('[eu4-coalition] idle timeout reached, exiting')
+  if (reason === 'idle') {
+    serviceLog.info('service.idle_exit', { reason })
+    console.log('[eu4-coalition] idle timeout reached, exiting')
+  }
   process.exit(0)
 }
 
@@ -387,6 +499,12 @@ function isMainModule() {
 
 if (isMainModule()) {
   main().catch((error) => {
+    try {
+      createServiceLoggers({ mirror: null }).service.error('service.fatal', {
+        message: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack ?? null : null,
+      })
+    } catch { /* logging must not mask the fatal error */ }
     console.error(`[eu4-coalition] fatal: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
     process.exit(1)
   })
