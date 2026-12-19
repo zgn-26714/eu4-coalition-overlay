@@ -1,0 +1,44 @@
+# 发布白名单仓库：默认忽略全部，只显式放行运行版内容。
+# 开发暂存、研究资料、真实存档、测试夹具、工具、文档与其他项目均不进入本仓库。
+/*
+!/.gitignore
+!/start-overlay.cmd
+!/stop-overlay.cmd
+!/eu4overlay/
+!/eu4coalition/
+!/runtime/
+
+# 生成的 Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# eu4overlay：只收 Python 源码与两类运行素材；旧显示设置备份不跟踪
+/eu4overlay/backups/
+/eu4overlay/assets/*
+!/eu4overlay/assets/flags/
+!/eu4overlay/assets/unit_models/
+/eu4overlay/assets/flags/*
+!/eu4overlay/assets/flags/*.png
+!/eu4overlay/assets/flags/manifest.json
+
+# eu4coalition：只收服务入口、package.json、lib 源码、
+# 随包运行时桥/psutil 与 rakaly；test、README 等开发材料不跟踪
+/eu4coalition/*
+!/eu4coalition/service.mjs
+!/eu4coalition/package.json
+!/eu4coalition/lib/
+/eu4coalition/lib/*
+!/eu4coalition/lib/*.js
+!/eu4coalition/lib/runtime/
+/eu4coalition/lib/runtime/*
+!/eu4coalition/lib/runtime/*.py
+!/eu4coalition/lib/runtime/psutil/
+/eu4coalition/lib/runtime/psutil/*
+!/eu4coalition/lib/runtime/psutil/*.py
+!/eu4coalition/lib/runtime/psutil/*.pyd
+!/eu4coalition/lib/runtime/psutil/LICENSE
+!/eu4coalition/bin/
+/eu4coalition/bin/*
+!/eu4coalition/bin/rakaly.exe
+!/eu4coalition/bin/LICENSE.rakaly.txt

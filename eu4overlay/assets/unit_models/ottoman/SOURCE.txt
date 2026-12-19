@@ -1,0 +1,7 @@
+EU4 unit-model portraits for the `ottoman` country unit_type (TUR family).
+Source game: Europa Universalis IV 1.37.5, gfx/models/Units/
+  infantry.png  <- TUR_01.mesh + TUR_01_diffuse.dds (TUR_INFANTRY_1; arms lowered from bind T-pose using mesh skin weights; slight 3/4 yaw)
+  cavalry.png   <- cavalry_horse.mesh + cavalry_horse_diffuse.dds, plus TUR_01 rider (TUR_CAVALRY_1 rider entity; 3/4 yaw, seated offset)
+  artillery.png <- artillery.mesh + siege_cannon_diffuse.dds (scale 1.1) with TUR_01 gunman (scale 0.5, TUR_ARTILLERY_1 attachments)
+Generated offline from the game's own 3D meshes/textures into transparent RGBA PNGs
+for the overlay's Pillow/Tk right-column portraits. No game files are modified.

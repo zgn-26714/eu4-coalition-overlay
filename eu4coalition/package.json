@@ -1,0 +1,19 @@
+{
+  "name": "eu4-coalition-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone loopback HTTP service for the EU4 coalition-watch analysis engine (no DSH runtime dependency).",
+  "main": "service.mjs",
+  "bin": {
+    "eu4-coalition-service": "service.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node service.mjs",
+    "once": "node service.mjs --once",
+    "test": "node --test test/*.test.mjs"
+  }
+}
