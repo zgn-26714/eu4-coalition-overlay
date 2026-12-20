@@ -76,7 +76,7 @@ function Copy-ReleaseTree {
 
 function Copy-CommonRelease {
     param([string]$DestRoot)
-    foreach ($name in @('start-overlay.cmd', 'stop-overlay.cmd', 'collect-diagnostics.cmd')) {
+    foreach ($name in @('start-overlay.cmd', 'stop-overlay.cmd', 'collect-diagnostics.cmd', 'LICENSE')) {
         Copy-ReleaseFile -RelativePath $name -DestRoot $DestRoot
     }
 

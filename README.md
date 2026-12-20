@@ -98,8 +98,12 @@ stop-overlay.cmd   强制停止后台进程
 collect-diagnostics.cmd  收集本地诊断信息
 ```
 
-## 说明与第三方组件
+## 许可证
 
-- 本仓库当前未附带项目级开源许可证；请勿默认将代码视为可自由再分发。
-- 第三方运行组件遵循各自许可：`eu4coalition/bin/LICENSE.rakaly.txt`（rakaly），以及 `runtime`、`eu4coalition/lib/runtime/psutil` 中附带的许可文件。
-- 本项目是社区工具，与 Paradox Interactive 无关；“欧陆风云 4 / Europa Universalis IV” 为其各自权利人的商标。
+本项目原创代码与文档采用 [MIT License](LICENSE) 发布，Copyright (c) 2026 huangnan。
+
+你可以自由使用、复制、修改、合并、发布、分发、再许可及/或销售本软件副本，但需在软件的所有副本或重要部分中保留版权声明和许可声明。软件按“现状”提供，不附带任何明示或暗示担保。
+
+第三方运行组件与游戏衍生素材继续遵循各自原有许可：`eu4coalition/bin/LICENSE.rakaly.txt`（rakaly），以及 `runtime`、`eu4coalition/lib/runtime/psutil` 中附带的许可文件；MIT 许可不改变这些第三方内容原有的许可与权利归属。
+
+本项目是社区工具，与 Paradox Interactive 无关；“欧陆风云 4 / Europa Universalis IV” 为其各自权利人的商标。
