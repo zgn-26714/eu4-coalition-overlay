@@ -8,4 +8,4 @@ is not started or read by this package.  This is a standalone Windows app and
 does not run inside DeepSeek Harness.
 """
 
-__version__ = "3.0.0"
+__version__ = "1.0.0-dev"

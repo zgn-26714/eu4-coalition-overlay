@@ -21,6 +21,7 @@ from ctypes import wintypes
 from . import charts
 from . import coalition_model as cm
 from . import anger_preheat
+from . import anger_chart
 from . import ring3d
 from . import strength_flags
 from . import unit_models
@@ -110,6 +111,20 @@ ANGER_SHAKE_STEP_MS = 35
 # clamp; double-click resets to the centre actual baseline.
 ANGER_LONGPRESS_MS = 1000
 ANGER_LONGPRESS_SLOP = 6.0
+
+# Page-2 "调教AI" snapshot-lock pilot (replaces the old always-live preheat
+# auto-start).  LOCKED is the resting state: the slider ignores every gesture
+# and only the bottom button responds.  A click captures one immutable pinned
+# snapshot (live model + current local context) and unlocks the slider; the
+# chart then only ever shows that pinned snapshot until the user leaves it.
+ANGER_PILOT_FEEDBACK_MS = 100
+ANGER_PILOT_HINT_LOCKED = "点「调教AI」解锁并锁定快照\n本地试算 · 上滑裁军 下滑增兵"
+ANGER_PILOT_HINT_ACTIVE = "快照已锁定 · 本地试算\n再点「调教AI」关闭 · 双击复位"
+ANGER_PILOT_HINT_FEEDBACK = "本地试算中…（100 ms 后进入快照）"
+# Page-2 custom reinforcement inputs: trailing debounce before the chart is
+# recomputed (each keypress only restarts this timer; unchanged/invalid values
+# never trigger a refresh).
+ANGER_CUSTOM_DEBOUNCE_MS = 200
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
@@ -280,7 +295,21 @@ class CoalitionCard:
         self._anger_display_position: float | None = None
         self._anger_display_view = None
         self._anger_display_from_cached_drag = False
+        self._anger_display_model = None
         self._anger_preheat = anger_preheat.AngerPreheatCache(self)
+        # P0-05 pilot state machine (LOCKED == _anger_pilot_active False).
+        self._anger_pilot_active = False
+        self._anger_pinned_model = None
+        self._anger_pinned_inputs = None
+        self._anger_pinned_context: dict | None = None
+        self._anger_pilot_feedback_job: str | None = None
+        self._anger_pilot_key_local: object = None
+        self._anger_pilot_key_model = None
+        self._anger_pilot_key_body: object = None
+        self._anger_hint_label = None
+        # P0-06 custom input trailing debounce (one shared timer).
+        self._custom_input_job: str | None = None
+        self._custom_input_pending = False
         # Persistent "故障诊断" chrome: the button is rebuilt with each page's
         # tab bar (and with placeholder cards), but its run state / result
         # queue survive page switches and snapshot rebuilds.
@@ -457,6 +486,10 @@ class CoalitionCard:
         """Allow real keyboard typing in one Entry (temporarily activatable)."""
         if self._closed:
             return
+        # Typing in a custom input changes the calculation context: leave any
+        # pinned snapshot first and release its worker.
+        if getattr(self, "_anger_pilot_active", False):
+            self._anger_pilot_exit(refresh=False, reset_position=False)
         self._anger_preheat_invalidate()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         if self._editing_kind is None:
@@ -482,6 +515,11 @@ class CoalitionCard:
             pass
 
     def _finish_editing(self, *, restore_focus: bool = True) -> None:
+        # Enter / Escape / focus-out / hide / page switch all land here: apply
+        # the latest valid custom values once (if a debounce is pending) and
+        # cancel its timer before leaving the edit state.
+        if getattr(self, "_custom_input_pending", False):
+            self._flush_custom_inputs()
         if self._editing_kind is None:
             return
         self._editing_kind = None
@@ -499,6 +537,72 @@ class CoalitionCard:
                     user32.SetForegroundWindow(wintypes.HWND(saved))
             except Exception:
                 pass
+
+    # ------------------------------------------- custom input debounce (P0-06)
+    def _cancel_custom_input_job(self) -> None:
+        """Cancel the pending custom-input timer and forget its pending state."""
+        job = getattr(self, "_custom_input_job", None)
+        if job is not None:
+            win = getattr(self, "win", None)
+            if win is not None:
+                try:
+                    win.after_cancel(job)
+                except Exception:
+                    pass
+        self._custom_input_job = None
+        self._custom_input_pending = False
+
+    def _custom_candidates(self) -> dict:
+        """Latest valid values of the three visible custom boxes."""
+        candidates = {}
+        for arm in cm.ARMS:
+            if arm in getattr(self, "_anger_vars", {}):
+                candidates[arm] = self._parse_entry_value(arm)
+            else:
+                try:
+                    candidates[arm] = int(self.counts.get(arm, 0) or 0)
+                except (TypeError, ValueError):
+                    candidates[arm] = 0
+        return candidates
+
+    def _flush_custom_inputs(self) -> bool:
+        """Apply the latest valid custom values once and refresh if needed.
+
+        Called by the debounce timer and synchronously by Enter / focus-out /
+        page switch / hide / close.  Unchanged or rejected values never cause
+        a chart refresh.  If a pinned snapshot is somehow still active it is
+        released first so the recompute always uses the live model.
+        """
+        pending = bool(getattr(self, "_custom_input_pending", False))
+        self._cancel_custom_input_job()
+        if self._closed:
+            return False
+        was_pilot = bool(getattr(self, "_anger_pilot_active", False))
+        if not pending and not was_pilot:
+            return False
+        candidates = self._custom_candidates()
+        changed = any(
+            candidates[arm] != int(self.counts.get(arm, 0) or 0) for arm in cm.ARMS
+        )
+        editing = self._editing_kind is not None
+        any_positive = any(value > 0 for value in candidates.values())
+        # Editing a positive mix leaves the "归零~" demo, as before.
+        mode_change = bool(editing and any_positive and self.suppress_all)
+        if was_pilot:
+            self._anger_pilot_exit(refresh=False)
+        if not (changed or mode_change or was_pilot):
+            return False
+        for arm, value in candidates.items():
+            self.counts[arm] = value
+        if mode_change:
+            self.suppress_all = False
+        self.slider_position = 0.5
+        self._refresh_anger_dynamic()
+        return True
+
+    def _on_custom_input_debounce(self) -> None:
+        self._custom_input_job = None
+        self._flush_custom_inputs()
 
     # --------------------------------------------------------------- geometry
     def _clamp_position(
@@ -686,9 +790,10 @@ class CoalitionCard:
         user32.ShowWindow.restype = wintypes.BOOL
         user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
         self._apply_styles(show=True)
-        if self._effective_page() == "anger":
-            self._anger_preheat_request_start()
-        else:
+        # P0-05: no automatic preheat.  The anger cache is only ever started
+        # by an explicit "调教AI" click (start_pinned); other pages just make
+        # sure no stray worker survives.
+        if self._effective_page() != "anger":
             self._anger_preheat_invalidate()
         self._drain_diagnostics_results()
         self._present_diagnostics_notice()
@@ -696,6 +801,10 @@ class CoalitionCard:
     def hide(self) -> None:
         if self._closed:
             return
+        # Hiding leaves the pinned snapshot and restores the live (LOCKED)
+        # baseline; the next show() rebuilds live data if it changed.  Preserve
+        # the local slider position as before P0-05.
+        self._anger_pilot_exit(refresh=False, reset_position=False)
         self._cancel_window_drag()
         self._finish_editing(restore_focus=True)
         self._stop_ring_animation()
@@ -720,11 +829,19 @@ class CoalitionCard:
         model = status.get("model")
         error = status.get("error")
         page = self._effective_page()
-        self._anger_preheat_sync_tick(model, page)
+        # P0-05: while ACTIVE the pinned snapshot owns the anger body.  New
+        # live models may only update header/footer chrome in place; they must
+        # never rebuild the body, overwrite the chart or cancel the pinned
+        # preheat worker.
+        pilot_body = bool(self._anger_pilot_active and page == "anger" and self._anger_pinned_model is not None)
+        self._anger_preheat_sync_tick(self._anger_pinned_model if pilot_body else model, page)
         try:
             # K2: one-entry cache keyed by exact model object + page + error +
             # full local-state fingerprint; repeated ticks are O(local tuple).
-            body_key = self._cached_body_key_for(model, error, page)
+            if pilot_body:
+                body_key = self._anger_pilot_body_key(error)
+            else:
+                body_key = self._cached_body_key_for(model, error, page)
         except Exception:
             body_key = None
         try:
@@ -762,6 +879,12 @@ class CoalitionCard:
         ):
             return
         if body_dirty:
+            if pilot_body:
+                # The pinned chart owns the body: never rebuild it from the
+                # live model.  Only retry a failed pinned paint in place.
+                if not self._rendered_ok:
+                    self._refresh_anger_dynamic()
+                return
             self._safe_render(status)
 
     def _is_foreground(self) -> bool:
@@ -786,6 +909,11 @@ class CoalitionCard:
 
     def _safe_render(self, status: dict | None = None) -> None:
         """Render without letting a Tk callback error disappear silently."""
+        # A full rebuild always renders live data: leave any pinned snapshot
+        # (and release its worker) before touching the widget tree.  Preserve
+        # the slider position for page switches/live refreshes; explicit
+        # resets centre it instead.
+        self._anger_pilot_exit(refresh=False, reset_position=False)
         self._anger_preheat_invalidate()
         self._rendered_ok = False
         try:
@@ -806,6 +934,7 @@ class CoalitionCard:
     def close(self) -> None:
         if self._closed:
             return
+        self._anger_pilot_exit(refresh=False)
         self._stop_ring_animation()
         self._finish_editing(restore_focus=False)
         self._closed = True
@@ -895,6 +1024,9 @@ class CoalitionCard:
         self._anger_display_position = None
         self._anger_display_view = None
         self._anger_display_from_cached_drag = False
+        self._anger_display_model = None
+        self._cancel_custom_input_job()
+        self._cancel_anger_pilot_feedback()
         other_job = getattr(self, "_other_build_job", None)
         if other_job is not None:
             win = getattr(self, "win", None)
@@ -950,6 +1082,8 @@ class CoalitionCard:
         self._anger_chart_photo = None
         self._anger_switch_photo = None
         self._anger_view = None
+        self._anger_hint_label = None
+        self._anger_pilot_overlay = None
         self._ring_canvas = None
         self._ring_photo = None
         self._ring_image_item = None
@@ -1031,6 +1165,468 @@ class CoalitionCard:
             cache.invalidate()
         else:
             cache.sync_owner(model=model, page=page)
+
+    # ------------------------------------------- "调教AI" snapshot pilot (P0-05)
+    def _anger_pilot_button_at(self, x: float, y: float) -> bool:
+        """True when logical chart pixel (x, y) is on the bottom "调教AI" button."""
+        try:
+            return bool(
+                anger_chart.anger_pilot_button_hit(
+                    x, y, ANGER_CHART_W, ANGER_CHART_H, ANGER_SWITCH_RESERVE
+                )
+            )
+        except Exception:
+            return False
+
+    def _anger_pilot_can_activate(self, view=None) -> bool:
+        """LOCKED -> ACTIVE gate: chart available and the slider may move.
+
+        Uses the same ``_anger_can_slide`` / locked semantics as the gestures,
+        so no-intention / no-eligible / already-zero-only charts stay locked.
+        """
+        if self._closed or self._effective_page() != "anger":
+            return False
+        if getattr(self, "_anger_chart_label", None) is None:
+            return False
+        view = view if isinstance(view, dict) else getattr(self, "_anger_view", None)
+        if not isinstance(view, dict) or not view.get("available"):
+            return False
+        try:
+            if self._anger_is_locked(view):
+                return False
+            return bool(self._anger_can_slide(view))
+        except Exception:
+            return False
+
+    def _snapshot_pilot_inputs(self, model):
+        """Capture the core's pinned input snapshot for ``model`` (or None)."""
+        fn = getattr(anger_preheat, "snapshot_inputs", None)
+        if not callable(fn):
+            return None
+        try:
+            result = fn(self, model=model)
+        except Exception as exc:
+            try:
+                self._log(f"anger pilot snapshot failed: {type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+            return None
+        return result if isinstance(result, dict) else None
+
+    def _freeze_pilot_inputs(self, inputs, model) -> dict:
+        """Card-side immutable copy of the captured context for fallback renders.
+
+        ``counts`` and ``pacified_tags`` are copied so later live-state edits
+        (for example the legacy ``_enter_cut_mode`` clearing a preview mode)
+        can never mutate the snapshot used by foreground pinned renders.
+        """
+        ctx = {
+            "model": model,
+            "counts": {arm: int(self.counts.get(arm, 0) or 0) for arm in cm.ARMS},
+            "suppress_all": bool(self.suppress_all),
+            "pacify_mode": bool(self.pacify_mode),
+            "pacified_tags": set(self.pacified_tags),
+            "cascade_hook": self.cascade_hook,
+            "targeter_scope": cm.normalize_targeter_scope(self.targeter_scope),
+            "gentle_hint": bool(self.anger_gentle_hint),
+        }
+        if isinstance(inputs, dict):
+            raw_counts = inputs.get("counts")
+            if isinstance(raw_counts, dict):
+                try:
+                    ctx["counts"] = {
+                        arm: int(raw_counts.get(arm, ctx["counts"][arm]) or 0) for arm in cm.ARMS
+                    }
+                except (TypeError, ValueError):
+                    pass
+            if "suppress_all" in inputs:
+                ctx["suppress_all"] = bool(inputs.get("suppress_all"))
+            if "pacify_mode" in inputs:
+                ctx["pacify_mode"] = bool(inputs.get("pacify_mode"))
+            if "pacified_tags" in inputs:
+                try:
+                    ctx["pacified_tags"] = set(inputs.get("pacified_tags") or ())
+                except Exception:
+                    pass
+            if "cascade_hook" in inputs:
+                ctx["cascade_hook"] = inputs.get("cascade_hook")
+            if "targeter_scope" in inputs:
+                try:
+                    ctx["targeter_scope"] = cm.normalize_targeter_scope(inputs.get("targeter_scope"))
+                except Exception:
+                    pass
+            if "gentle_hint" in inputs:
+                ctx["gentle_hint"] = bool(inputs.get("gentle_hint"))
+        return ctx
+
+    def _anger_pinned_context_matches_live(self, live_model) -> bool:
+        """Whether the captured context equals the current live local state."""
+        ctx = self._anger_pinned_context
+        if not isinstance(ctx, dict) or ctx.get("model") is not live_model:
+            return False
+        return self._anger_pinned_local_matches_live()
+
+    def _anger_pinned_local_matches_live(self) -> bool:
+        """Whether local inputs still match the pinned snapshot (model ignored)."""
+        ctx = self._anger_pinned_context
+        if not isinstance(ctx, dict):
+            return False
+        try:
+            for arm in cm.ARMS:
+                if int((ctx.get("counts") or {}).get(arm, 0) or 0) != int(self.counts.get(arm, 0) or 0):
+                    return False
+            return (
+                bool(ctx.get("suppress_all")) == bool(self.suppress_all)
+                and bool(ctx.get("pacify_mode")) == bool(self.pacify_mode)
+                and set(ctx.get("pacified_tags") or ()) == set(self.pacified_tags)
+                and bool(ctx.get("gentle_hint")) == bool(self.anger_gentle_hint)
+                and ctx.get("cascade_hook") is self.cascade_hook
+                and ctx.get("targeter_scope") == cm.normalize_targeter_scope(self.targeter_scope)
+            )
+        except Exception:
+            return False
+
+    def _anger_pinned_view(self, position=None):
+        """Build one view from the pinned model + captured inputs only."""
+        model = self._anger_pinned_model
+        if model is None:
+            return None, None
+        ctx = self._anger_pinned_context if isinstance(self._anger_pinned_context, dict) else {}
+        counts = ctx.get("counts") if isinstance(ctx.get("counts"), dict) else self.counts
+        pos = self.slider_position if position is None else position
+        try:
+            view = cm.anger_view(
+                model,
+                counts,
+                bool(ctx.get("suppress_all", False)),
+                cascade_hook=ctx.get("cascade_hook", self.cascade_hook),
+                pacify_mode=bool(ctx.get("pacify_mode", False)),
+                pacified_tags=set(ctx.get("pacified_tags") or ()),
+                slider_position=pos,
+                gentle_hint=bool(ctx.get("gentle_hint", self.anger_gentle_hint)),
+                targeter_scope=ctx.get("targeter_scope", self.targeter_scope),
+            )
+        except Exception:
+            return model, None
+        return model, view
+
+    def _anger_pilot_start_preheat(self) -> bool:
+        """Start the pinned bottom-first preheat worker (only explicit trigger)."""
+        cache = getattr(self, "_anger_preheat", None)
+        inputs = getattr(self, "_anger_pinned_inputs", None)
+        if cache is None or not isinstance(inputs, dict):
+            return False
+        starter = getattr(cache, "start_pinned", None)
+        if not callable(starter):
+            return False
+        try:
+            return bool(starter(self, inputs))
+        except Exception as exc:
+            try:
+                self._log(f"anger pilot preheat failed: {type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+            try:
+                cache.invalidate()
+            except Exception:
+                pass
+            return False
+
+    def _anger_pilot_body_key(self, error=None):
+        """Body signature of the pinned snapshot (cached per local state)."""
+        model = self._anger_pinned_model
+        if model is None:
+            return None
+        local = self._body_key_local_state()
+        if (
+            self._anger_pilot_key_body is not None
+            and self._anger_pilot_key_model is model
+            and self._anger_pilot_key_local == local
+        ):
+            return self._anger_pilot_key_body
+        _, view = self._anger_pinned_view(self.slider_position)
+        if not isinstance(view, dict):
+            return None
+        key = self._anger_body_key_from_view(view, model)
+        self._anger_pilot_key_model = model
+        self._anger_pilot_key_local = local
+        self._anger_pilot_key_body = key
+        return key
+
+    def _update_anger_pilot_hint(self) -> None:
+        hint = getattr(self, "_anger_hint_label", None)
+        if hint is None:
+            return
+        active = bool(getattr(self, "_anger_pilot_active", False))
+        try:
+            hint.configure(
+                text=ANGER_PILOT_HINT_ACTIVE if active else ANGER_PILOT_HINT_LOCKED,
+                fg=(T["accent"] if active else TEXT_DIM),
+            )
+        except Exception:
+            pass
+        self._update_anger_pilot_button()
+
+    def _update_anger_pilot_button(self) -> None:
+        """Show the bright azure pill ONLY while the snapshot is ACTIVE.
+
+        The chart's own pill is always the muted/neutral porcelain style, so
+        the default page doesn't look enabled.  While ACTIVE, this Tk Canvas
+        overlays the drawn pill with the highlighted azure state.  Hiding the
+        overlay returns to the muted base artwork.
+        """
+        canvas = getattr(self, "_anger_pilot_overlay", None)
+        if canvas is None:
+            return
+        try:
+            if not canvas.winfo_exists():
+                return
+            active = bool(getattr(self, "_anger_pilot_active", False))
+            if not active:
+                canvas.place_forget()
+                return
+            bg = getattr(self, "_anger_pilot_overlay_bg", None) or CARD_BG
+            w = getattr(self, "_anger_pilot_overlay_w", 54)
+            h = getattr(self, "_anger_pilot_overlay_h", 21)
+            canvas.configure(bg=bg)
+            canvas.delete("all")
+            # Rounded capsule drawn as a thick round-capped line.
+            r = max(1.0, h / 2.0)
+            canvas.create_line(r, h / 2.0, w - r, h / 2.0, width=h,
+                               fill="#2F7DF6", capstyle="round")
+            canvas.create_line(r + 1.0, h / 2.0 - 1.0, w - r - 1.0, h / 2.0 - 1.0,
+                               width=max(2, h - 4), fill="#4C9BFF", capstyle="round")
+            canvas.create_text(w / 2.0, h / 2.0, text=anger_chart.PILOT_BUTTON_LABEL,
+                               font=(self.font_cn, -10, "bold"), fill="#FFFFFF")
+            x = int(round(getattr(self, "_anger_pilot_overlay_x", 0)))
+            y = int(round(getattr(self, "_anger_pilot_overlay_y", 0)))
+            canvas.place(x=x, y=y, width=w, height=h)
+            canvas.lift()
+        except Exception:
+            pass
+
+    def _on_anger_pilot_overlay_click(self, event=None):
+        return self._on_anger_pilot_button(event)
+
+    def _cancel_anger_pilot_feedback(self) -> None:
+        job = getattr(self, "_anger_pilot_feedback_job", None)
+        if job is not None:
+            win = getattr(self, "win", None)
+            if win is not None:
+                try:
+                    win.after_cancel(job)
+                except Exception:
+                    pass
+        self._anger_pilot_feedback_job = None
+
+    def _finish_anger_pilot_feedback(self) -> None:
+        self._anger_pilot_feedback_job = None
+        if self._closed:
+            return
+        # Retire the short visible acknowledgement; normal active/locked hint
+        # returns with the current state.
+        self._update_anger_pilot_hint()
+
+    def _anger_pilot_feedback(self) -> None:
+        """100 ms non-blocking acknowledgement; never sleep or block input."""
+        self._cancel_anger_pilot_feedback()
+        win = getattr(self, "win", None)
+        if win is None:
+            return
+        try:
+            hint = getattr(self, "_anger_hint_label", None)
+            if hint is not None:
+                hint.configure(text=ANGER_PILOT_HINT_FEEDBACK, fg=T["accent"])
+            self._anger_pilot_feedback_job = win.after(
+                ANGER_PILOT_FEEDBACK_MS, self._finish_anger_pilot_feedback
+            )
+        except Exception:
+            self._anger_pilot_feedback_job = None
+
+    def _anger_pilot_exit(self, *, refresh: bool = False, reset_position: bool = True) -> bool:
+        """ACTIVE -> LOCKED: release the pinned snapshot and its worker.
+
+        Non-blocking: ``invalidate`` only signals the old worker.  The slider
+        returns to the 0.5 actual baseline.  With ``refresh=True`` the chart is
+        immediately repainted from the current live model.
+        """
+        was = bool(getattr(self, "_anger_pilot_active", False))
+        self._anger_pilot_active = False
+        self._anger_pinned_model = None
+        self._anger_pinned_inputs = None
+        self._anger_pinned_context = None
+        self._anger_pilot_key_local = None
+        self._anger_pilot_key_model = None
+        self._anger_pilot_key_body = None
+        self._anger_after_double = False
+        if was:
+            if reset_position:
+                self.slider_position = 0.5
+            self._cancel_anger_longpress_timer()
+            self._cancel_anger_longpress_animation()
+            self._cancel_anger_jobs()
+            self._anger_refresh_due = False
+            self._anger_drag_active = False
+            self._anger_drag_changed = False
+            self._anger_drag_offset = 0.0
+            self._anger_drag_last_y = None
+            self._anger_drag_origin_y = None
+            self._anger_press_origin = None
+            self._anger_longpress_triggered = False
+            self._anger_force_preview = False
+            self._anger_shake_latched = False
+            self._anger_shake_frame = 0
+            label = getattr(self, "_anger_chart_label", None)
+            if label is not None:
+                try:
+                    if label.winfo_exists():
+                        label.place_configure(x=0, y=0)
+                except Exception:
+                    pass
+        self._anger_preheat_invalidate()
+        self._cancel_anger_pilot_feedback()
+        self._update_anger_pilot_hint()
+        if refresh and was and not self._closed:
+            self._refresh_anger_dynamic()
+        return was
+
+    def _anger_pilot_activate(self) -> bool:
+        """LOCKED -> ACTIVE: pin the current live model + local context."""
+        if self._closed:
+            return False
+        if self._anger_pilot_active:
+            return self._anger_pilot_recapture()
+        if not self._anger_pilot_can_activate():
+            return False
+        status = self._status_now()
+        model = status.get("model")
+        if model is None:
+            return False
+        inputs = self._snapshot_pilot_inputs(model)
+        ctx = self._freeze_pilot_inputs(inputs, model)
+        self._cancel_anger_longpress_timer()
+        self._cancel_anger_longpress_animation()
+        self._anger_drag_active = False
+        self._anger_drag_changed = False
+        self._anger_drag_offset = 0.0
+        self._anger_drag_last_y = None
+        self._anger_drag_origin_y = None
+        self._anger_press_origin = None
+        self._anger_longpress_triggered = False
+        self._anger_force_preview = False
+        self._anger_pilot_active = True
+        self._anger_pinned_model = model
+        self._anger_pinned_inputs = inputs
+        self._anger_pinned_context = ctx
+        self._anger_pilot_key_local = None
+        self._anger_pilot_key_model = None
+        self._anger_pilot_key_body = None
+        # Release any legacy/stale cache state, then start the pinned worker.
+        self._anger_preheat_invalidate()
+        self._anger_pilot_start_preheat()
+        self._update_anger_pilot_hint()
+        self._anger_pilot_feedback()
+        # The first screen is already correct when the slider sits at the
+        # centre and the chart shows this exact live model: skip the redraw.
+        try:
+            disp_pos = (
+                float(self._anger_display_position)
+                if self._anger_display_position is not None else None
+            )
+        except (TypeError, ValueError):
+            disp_pos = None
+        at_centre = abs(float(self.slider_position) - 0.5) <= 1e-12
+        displayed_live = bool(
+            at_centre
+            and disp_pos is not None
+            and abs(disp_pos - 0.5) <= 1e-9
+            and self._anger_display_model is model
+            and isinstance(self._anger_display_view, dict)
+        )
+        if not displayed_live:
+            # Preserve the local knob position when activation happens after a
+            # page switch/hide (the slider may still sit at an old preview
+            # position).  Only an explicit re-click (recapture) / double-click
+            # reset parks the knob back at the centre.
+            self._refresh_anger_dynamic()
+        return True
+
+    def _anger_pilot_recapture(self) -> bool:
+        """ACTIVE re-click: cancel the old worker and pin a fresh live snapshot."""
+        if not self._anger_pilot_active:
+            return self._anger_pilot_activate()
+        if self._closed or self._effective_page() != "anger" or self._anger_chart_label is None:
+            return False
+        status = self._status_now()
+        live_model = status.get("model")
+        if live_model is None:
+            # Nothing newer to pin: keep the current snapshot untouched.
+            return False
+        try:
+            disp_pos = (
+                float(self._anger_display_position)
+                if self._anger_display_position is not None else None
+            )
+        except (TypeError, ValueError):
+            disp_pos = None
+        at_centre = abs(float(self.slider_position) - 0.5) <= 1e-12
+        displayed_current = bool(
+            at_centre
+            and disp_pos is not None
+            and abs(disp_pos - 0.5) <= 1e-9
+            and self._anger_display_model is live_model
+            and isinstance(self._anger_display_view, dict)
+            and self._anger_pinned_context_matches_live(live_model)
+        )
+        # Cancel the old worker first (non-blocking) and park at the centre.
+        self._anger_preheat_invalidate()
+        self._cancel_anger_longpress_timer()
+        self._cancel_anger_longpress_animation()
+        self.slider_position = 0.5
+        inputs = self._snapshot_pilot_inputs(live_model)
+        self._anger_pinned_model = live_model
+        self._anger_pinned_inputs = inputs
+        self._anger_pinned_context = self._freeze_pilot_inputs(inputs, live_model)
+        self._anger_pilot_key_local = None
+        self._anger_pilot_key_model = None
+        self._anger_pilot_key_body = None
+        self._anger_after_double = False
+        try:
+            new_group = unit_models.unit_group_from_snapshot(live_model)
+        except Exception:
+            new_group = self._anger_unit_group
+        if new_group != self._anger_unit_group or not self._rendered_ok:
+            # The right-column unit art belongs to the previous model's
+            # country: rebuild the page for the fresh live snapshot and lock
+            # that new page again.
+            self._anger_pilot_active = False
+            self._anger_pinned_model = None
+            self._anger_pinned_inputs = None
+            self._anger_pinned_context = None
+            self._anger_preheat_invalidate()
+            self.slider_position = 0.5
+            self._update_anger_pilot_hint()
+            self._safe_render(status)
+            return self._anger_pilot_activate()
+        self._anger_pilot_start_preheat()
+        self._update_anger_pilot_hint()
+        self._anger_pilot_feedback()
+        if not displayed_current:
+            self._refresh_anger_dynamic()
+        return True
+
+    def _on_anger_pilot_button(self, event=None):
+        """Bottom "调教AI" toggle: ON when LOCKED, OFF when ACTIVE."""
+        if self._closed:
+            return "break"
+        if self._anger_pilot_active:
+            # Explicit OFF: release the pinned snapshot/worker, unlock the
+            # slider (LOCKED), centre it and repaint the current live data.
+            # To take a newer snapshot the user simply clicks ON again.
+            self._anger_pilot_exit(refresh=True)
+        else:
+            self._anger_pilot_activate()
+        return "break"
 
     def _anger_preheat_cancel_refresh_job(self) -> None:
         job = getattr(self, "_anger_refresh_job", None)
@@ -1178,6 +1774,12 @@ class CoalitionCard:
             self.slider_position = exact
         self._anger_display_view = frame.view
         self._anger_display_from_cached_drag = True
+        if self._anger_pilot_active:
+            self._anger_display_model = self._anger_pinned_model
+        else:
+            inputs = getattr(cache, "inputs", None)
+            if isinstance(inputs, dict) and inputs.get("model") is not None:
+                self._anger_display_model = inputs.get("model")
         cache.hits += 1
         # Cached paint covers this position: drop any pending 40ms trailing
         # redraw so it cannot repaint the whole frame behind the drag.
@@ -1198,6 +1800,7 @@ class CoalitionCard:
         old_display = self._anger_display_position
         old_display_view = getattr(self, "_anger_display_view", None)
         old_cached_flag = bool(getattr(self, "_anger_display_from_cached_drag", False))
+        old_display_model = getattr(self, "_anger_display_model", None)
         exact = float(self.slider_position)
         try:
             label.configure(image=frame.photo)
@@ -1218,6 +1821,7 @@ class CoalitionCard:
             self._anger_display_position = float(self.slider_position)
             self._anger_display_view = view
             self._anger_display_from_cached_drag = False
+            self._anger_display_model = model
             unit_group = unit_models.unit_group_from_snapshot(model)
             raw_key = self._anger_body_key_from_view(view, model)
             self._rendered_ok = True
@@ -1243,6 +1847,7 @@ class CoalitionCard:
                 self._anger_display_position = old_display
                 self._anger_display_view = old_display_view
                 self._anger_display_from_cached_drag = old_cached_flag
+                self._anger_display_model = old_display_model
                 if isinstance(old_display_view, dict) and old_display is not None:
                     self.slider_position = float(old_display)
                     try:
@@ -1276,16 +1881,20 @@ class CoalitionCard:
             return False
         try:
             status = self._status_now()
-            model = status.get("model")
-            if model is None:
-                return False
-            view = cm.anger_view(
-                model, self.counts, self.suppress_all, cascade_hook=self.cascade_hook,
-                pacify_mode=self.pacify_mode, pacified_tags=self.pacified_tags,
-                slider_position=self.slider_position, gentle_hint=self.anger_gentle_hint,
-                targeter_scope=self.targeter_scope,
-            )
-            if not view.get("available"):
+            if self._anger_pilot_active:
+                # Pinned: same model + same captured inputs as the worker.
+                model, view = self._anger_pinned_view(self.slider_position)
+            else:
+                model = status.get("model")
+                if model is None:
+                    return False
+                view = cm.anger_view(
+                    model, self.counts, self.suppress_all, cascade_hook=self.cascade_hook,
+                    pacify_mode=self.pacify_mode, pacified_tags=self.pacified_tags,
+                    slider_position=self.slider_position, gentle_hint=self.anger_gentle_hint,
+                    targeter_scope=self.targeter_scope,
+                )
+            if model is None or not isinstance(view, dict) or not view.get("available"):
                 return False
             frame = cache.lookup_exact(self, self.slider_position, fresh_view=view)
         except Exception as exc:
@@ -1758,6 +2367,8 @@ class CoalitionCard:
         Custom troop counts (user input) and the independent page-3
         ``world_scope`` are intentionally left untouched.
         """
+        if getattr(self, "_anger_pilot_active", False):
+            self._anger_pilot_exit(refresh=False)
         self._anger_preheat_invalidate()
         self.slider_position = 0.5
         self.suppress_all = False
@@ -1770,6 +2381,8 @@ class CoalitionCard:
         """Flip the shared page-1/2 targeter scope and re-render the page."""
         if self.page not in ("strength", "anger"):
             return "break"
+        if getattr(self, "_anger_pilot_active", False):
+            self._anger_pilot_exit(refresh=False)
         self._anger_preheat_invalidate()
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=True)
@@ -2106,6 +2719,9 @@ class CoalitionCard:
     def _render(self, status: dict | None = None) -> None:
         if self._closed:
             return
+        # A full render always shows live data; never keep a pinned snapshot.
+        if getattr(self, "_anger_pilot_active", False):
+            self._anger_pilot_exit(refresh=False, reset_position=False)
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=False)
         self._stop_ring_animation()
@@ -2172,8 +2788,8 @@ class CoalitionCard:
         self._render_key = self._state_key_from_parts(
             page, body_key, chrome_key, model=model, error=error
         )
-        if self.visible and page == "anger":
-            self._anger_preheat_request_start()
+        # P0-05: no automatic preheat here.  Only the explicit "调教AI"
+        # button starts the pinned worker.
 
     def _build_loading_or_error(self, error: dict | None) -> None:
         body = self._frame(self.content)
@@ -3130,6 +3746,7 @@ class CoalitionCard:
         self._anger_display_position = float(self.slider_position)
         self._anger_display_view = view
         self._anger_display_from_cached_drag = False
+        self._anger_display_model = model
 
         head = self._frame(body)
         head.pack(fill="x")
@@ -3189,6 +3806,42 @@ class CoalitionCard:
         chart_label.bind("<Leave>", self._on_anger_chart_leave)
         chart_label.bind("<MouseWheel>", self._on_anger_chart_wheel)
         chart_label.bind("<Double-Button-1>", self._on_anger_chart_double_click)
+
+        # The chart's own "调教AI" pill is always the neutral (muted) artwork.
+        # Only while the pilot snapshot is ACTIVE does this small transparent-
+        # looking Canvas overlay paint the bright azure highlighted state.
+        # It is also a real click target for the toggle (the Label's bindings
+        # still handle event_generate calls used by tests/accessibility).
+        self._anger_pilot_overlay = None
+        if not chart_failed:
+            try:
+                px0, py0, px1, py1 = anger_chart.anger_pilot_button_pill_rect(
+                    chart_w, chart_h, ANGER_SWITCH_RESERVE
+                )
+                if px1 > px0 and py1 > py0:
+                    ox = int(math.floor(px0))
+                    oy = int(math.floor(py0))
+                    ow = max(1, int(math.ceil(px1)) - ox)
+                    oh = max(1, int(math.ceil(py1)) - oy)
+                    mid_y = min(chart_h - 1, max(0, oy + oh // 2))
+                    c1 = anger_pil.getpixel((max(0, ox - 2), mid_y))
+                    c2 = anger_pil.getpixel((min(chart_w - 1, ox + ow + 2), mid_y))
+                    bg = "#%02x%02x%02x" % tuple(
+                        int(round((c1[i] + c2[i]) / 2.0)) for i in range(3)
+                    )
+                    overlay = self.tk.Canvas(
+                        chart_holder, width=ow, height=oh, bg=bg,
+                        highlightthickness=0, bd=0,
+                    )
+                    overlay.bind("<Button-1>", self._on_anger_pilot_overlay_click)
+                    self._anger_pilot_overlay_x = ox
+                    self._anger_pilot_overlay_y = oy
+                    self._anger_pilot_overlay_w = ow
+                    self._anger_pilot_overlay_h = oh
+                    self._anger_pilot_overlay_bg = bg
+                    self._anger_pilot_overlay = overlay
+            except Exception:
+                self._anger_pilot_overlay = None
 
         controls = self._frame(main, width=ANGER_CONTROLS_W, height=chart_h)
         controls.pack(side="left", anchor="n", padx=(ANGER_COLUMN_GAP, 0))
@@ -3253,14 +3906,16 @@ class CoalitionCard:
 
         hint = self._label(
             controls,
-            "中点当前实际 · 长按1秒到底\n双击复位 · 上滑裁军 下滑增兵",
+            ANGER_PILOT_HINT_ACTIVE if self._anger_pilot_active else ANGER_PILOT_HINT_LOCKED,
             self.f_tiny,
-            TEXT_DIM,
+            T["accent"] if self._anger_pilot_active else TEXT_DIM,
             wraplength=ANGER_CONTROLS_W - 8,
             justify="center",
             anchor="center",
         )
         hint.pack(anchor="center", pady=(5, 0))
+        self._anger_hint_label = hint
+        self._update_anger_pilot_button()
 
         # Shared page-1/2 targeter-scope toggle: its own 18px row directly
         # beneath the 416x320 chart artwork (centred on the chart, window
@@ -3476,8 +4131,13 @@ class CoalitionCard:
 
     def _anger_cursor_at(self, x: float, y: float) -> str:
         """Unified hand-cursor rule for page 2's three click targets."""
-        if self._anger_pacify_at(x, y) or self._anger_slider_at(x, y):
+        if self._anger_pilot_button_at(x, y):
+            return "hand2" if (self._anger_pilot_active or self._anger_pilot_can_activate()) else ""
+        if self._anger_pacify_at(x, y):
             return "hand2"
+        # P0-05: the slider is only a hand target after "调教AI" unlocks it.
+        if self._anger_slider_at(x, y):
+            return "hand2" if (self._anger_pilot_active and self._anger_can_slide()) else ""
         if self._anger_bar_at(x, y):
             return "hand2"
         return ""
@@ -3506,8 +4166,16 @@ class CoalitionCard:
         # 1) the small "外交安抚" pill (always the top-priority target)
         if self._anger_pacify_at(event.x, event.y):
             return self._on_toggle_pacify(event)
-        # 2) the centred bidirectional slider (up = cut, down = reinforce/clear)
+        # 2) P0-05: bottom "调教AI" button.  It sits inside the old slider hit
+        # corridor, so it must be tested before the slider and must never
+        # begin a drag.
+        if self._anger_pilot_button_at(event.x, event.y):
+            return self._on_anger_pilot_button(event)
+        # 3) the centred bidirectional slider (up = cut, down = reinforce/clear)
+        # is usable only while the explicit pilot snapshot is ACTIVE.
         if self._anger_slider_at(event.x, event.y):
+            if not self._anger_pilot_active and not self._anger_is_locked():
+                return "break"
             if self._editing_kind is not None:
                 self._finish_editing(restore_focus=True)
             self._cancel_anger_longpress_timer()
@@ -3723,6 +4391,9 @@ class CoalitionCard:
         if not self._anger_drag_active:
             self._set_anger_cursor(event.x, event.y)
             return "break"
+        if not self._anger_pilot_active and not self._anger_is_locked():
+            self._anger_drag_active = False
+            return "break"
         previous_y = self._anger_drag_last_y
         self._anger_drag_last_y = float(event.y)
         if self._anger_longpress_triggered:
@@ -3819,6 +4490,14 @@ class CoalitionCard:
             return None
         if not self._anger_slider_at(x, y):
             return None
+        # Wheel is part of the slider gesture: locked until "调教AI", and
+        # never active over the bottom button itself.
+        if self._anger_pilot_button_at(x, y):
+            return "break"
+        # A native no-intention/no-eligible lock may still show the old cute
+        # shake feedback; otherwise a pilot-LOCKED slider ignores the wheel.
+        if not self._anger_pilot_active and not self._anger_is_locked():
+            return "break"
         if delta == 0.0:
             return "break"
         self._cancel_anger_longpress_timer()
@@ -3896,6 +4575,8 @@ class CoalitionCard:
         self._anger_longpress_job = None
         if self._closed or not self._anger_drag_active or self._anger_longpress_triggered:
             return
+        if not self._anger_pilot_active:
+            return
         if not self._anger_can_longpress_bottom():
             return
         self._start_anger_glide_to_bottom()
@@ -3937,6 +4618,10 @@ class CoalitionCard:
             # Tk's <Double-Button-1> replaces the second <Button-1>; keep the
             # pacify pill / calm-pillar clicks behaving as normal clicks.
             return self._on_toggle_pacify(event)
+        if self._anger_pilot_button_at(x, y):
+            # A rapid double press on the button is two explicit button
+            # activations (re-pin), never a slider reset/drag.
+            return self._on_anger_pilot_button(event)
         if not self._anger_slider_at(x, y):
             return self._on_anger_chart_click(event)
         if bool(getattr(self, "_anger_after_double", False)):
@@ -3950,6 +4635,11 @@ class CoalitionCard:
         last_click = float(getattr(self, "_anger_last_click_at", 0.0) or 0.0)
         if last_click > 0.0 and (time.monotonic() - last_click) > 0.5:
             return self._on_anger_chart_click(event)
+        if not self._anger_pilot_active and not self._anger_is_locked():
+            # Pilot-LOCKED normal slider: no reset/drag until "调教AI".
+            # Native no-intention/no-eligible locks keep the old cute shake
+            # feedback path (they cannot move the knob either way).
+            return "break"
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=True)
         self._cancel_anger_longpress_timer()
@@ -3974,8 +4664,12 @@ class CoalitionCard:
         # Reset means back to "current actual": leave pacify/custom/suppress
         # previews as well, and cancel any pending gentle-only nothing.
         self._enter_cut_mode()
-        self.slider_position = 0.5
-        self._refresh_anger_dynamic()
+        # P0-05: double-click is the explicit reset: release the pinned
+        # snapshot/worker, unlock to LOCKED, centre and repaint live data.
+        self._anger_pilot_exit(refresh=True)
+        # The next press is a fresh single click (or a fresh "调教AI"
+        # activation), never a second reset; preserve the legacy guard.
+        self._anger_after_double = True
         return "break"
 
     def _on_anger_chart_motion(self, event):
@@ -4059,6 +4753,10 @@ class CoalitionCard:
         """Toggle the pacify sandbox; leaving it clears the calmed tags."""
         if self._anger_chart_label is None:
             return "break"
+        # Pacify is a different calculation context: release an ACTIVE pilot
+        # snapshot first so the live mode change is visible (P0-05).
+        if getattr(self, "_anger_pilot_active", False):
+            self._anger_pilot_exit(refresh=False)
         self._anger_preheat_invalidate()
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=True)
@@ -4079,6 +4777,8 @@ class CoalitionCard:
         """Zero one hot red pillar (add its tag to the pacify set) and redraw."""
         if not self.pacify_mode or self._anger_chart_label is None:
             return "break"
+        if getattr(self, "_anger_pilot_active", False):
+            self._anger_pilot_exit(refresh=False)
         self._anger_preheat_invalidate()
         view = self._anger_view
         if not isinstance(view, dict) or not tag:
@@ -4193,16 +4893,31 @@ class CoalitionCard:
         except Exception:
             return
         status = self._status_now()
-        model = status.get("model")
-        if model is None:
-            return
-        view = cm.anger_view(
-            model, self.counts, self.suppress_all, cascade_hook=self.cascade_hook,
-            pacify_mode=self.pacify_mode, pacified_tags=self.pacified_tags,
-            slider_position=self.slider_position, gentle_hint=self.anger_gentle_hint,
-            targeter_scope=self.targeter_scope,
-        )
-        if not view.get("available"):
+        if self._anger_pilot_active:
+            # A direct local-state change (custom counts, pacify, scope,
+            # editing flags, ...) invalidates the pinned calculation context.
+            # UI handlers exit explicitly; this is the safety net for direct
+            # state mutations/legacy callers and never reacts to a new live
+            # model object.
+            if self._editing_kind is not None or not self._anger_pinned_local_matches_live():
+                # Keep the position the user just dragged to; this implicit
+                # context change is not an explicit double-click reset.
+                self._anger_pilot_exit(refresh=False, reset_position=False)
+        if self._anger_pilot_active:
+            # P0-05 ACTIVE: always the pinned model + the same captured inputs
+            # as the pinned preheat worker, never the newest live model.
+            model, view = self._anger_pinned_view(self.slider_position)
+        else:
+            model = status.get("model")
+            if model is None:
+                return
+            view = cm.anger_view(
+                model, self.counts, self.suppress_all, cascade_hook=self.cascade_hook,
+                pacify_mode=self.pacify_mode, pacified_tags=self.pacified_tags,
+                slider_position=self.slider_position, gentle_hint=self.anger_gentle_hint,
+                targeter_scope=self.targeter_scope,
+            )
+        if model is None or not isinstance(view, dict) or not view.get("available"):
             return
         cache = getattr(self, "_anger_preheat", None)
         if cache is not None and cache.active:
@@ -4219,7 +4934,11 @@ class CoalitionCard:
         try:
             from PIL import ImageTk
 
-            self._anger_preheat_prepare_foreground()
+            # Pinned miss: render directly under RENDER_LOCK (may wait for the
+            # worker's current frame) WITHOUT prepare_foreground_render(), so
+            # the partial pinned preheat is never cleared.
+            if not self._anger_pilot_active:
+                self._anger_preheat_prepare_foreground()
             pil = anger_preheat.render_locked(
                 view, ANGER_CHART_W, ANGER_CHART_H, T, right_reserve=ANGER_SWITCH_RESERVE
             )
@@ -4241,6 +4960,7 @@ class CoalitionCard:
         self._apply_anger_view_text(view, no_eligible)
         self._anger_display_view = view
         self._anger_display_from_cached_drag = False
+        self._anger_display_model = model
         # Advance the rendered body signature from this same status/model/view
         # so the next tick() does not rebuild the whole page for data already
         # painted here.  Header/footer chrome is deliberately NOT claimed: if
@@ -4260,12 +4980,14 @@ class CoalitionCard:
                 model=model,
                 error=status.get("error"),
             )
-        if self.visible and self._effective_page() == "anger" and not self._anger_drag_active:
-            self._anger_preheat_request_start()
+        # P0-05: no automatic preheat.  Only an explicit "调教AI" click starts
+        # the pinned worker (see _anger_pilot_activate/_recapture).
 
     def _on_toggle_suppress(self, _event=None):
         if self._anger_chart_label is None:
             return "break"
+        if self._anger_pilot_active:
+            self._anger_pilot_exit(refresh=False)
         self._anger_preheat_invalidate()
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=True)
@@ -4279,32 +5001,51 @@ class CoalitionCard:
         return "break"
 
     def _on_entry_click(self, _event, kind: str, entry):
-        self._anger_preheat_invalidate()
+        was_pilot = bool(getattr(self, "_anger_pilot_active", False))
         was_cut = abs(float(self.slider_position) - 0.5) > 1e-12 or (
             isinstance(self._anger_view, dict) and self._anger_view.get("mode") in ("cut", "reinforce")
         )
+        if was_pilot:
+            self._anger_pilot_exit(refresh=False)
+        self._anger_preheat_invalidate()
         # Typing a custom reinforcement preview is mutually exclusive with the
         # slider preview; park the knob back at the centre while editing.
         self.slider_position = 0.5
         self._begin_editing(kind, entry)
-        if was_cut:
+        # Leaving a pinned preview can change the displayed values even when
+        # the knob was already centred (the live model may have advanced).
+        if was_pilot or was_cut:
             self._refresh_anger_dynamic()
         return "break"
 
     def _on_custom_key(self, kind: str) -> None:
-        self._anger_preheat_invalidate()
-        value = self._parse_entry_value(kind)
-        self.counts[kind] = value
-        self.slider_position = 0.5
+        """P0-06: debounce custom troop edits instead of repainting per key.
+
+        The visible Entry value is parsed only at flush time; an invalid or
+        unchanged value never costs a full chart render.  ``counts`` changes
+        only when the single trailing timer fires (or Enter/focus-out flushes).
+        """
         if self._editing_kind is None:
             return
-        if any(int(self.counts.get(k, 0)) > 0 for k in cm.ARMS):
-            # Editing the custom boxes leaves the zero-all demo and previews
-            # the entered troop mix in the same chart.
-            self.suppress_all = False
-        self._refresh_anger_dynamic()
+        if self._closed:
+            return
+        self._cancel_custom_input_job()
+        self._custom_input_pending = True
+        try:
+            self._custom_input_job = self.win.after(
+                ANGER_CUSTOM_DEBOUNCE_MS, self._on_custom_input_debounce
+            )
+        except Exception:
+            # A destroyed/withdrawn window must not trap the typed value.
+            self._custom_input_job = None
+            self._flush_custom_inputs()
 
     def _on_clear_custom(self) -> None:
+        # Explicit clear is immediate: never flush the values that were about
+        # to be replaced by zero.
+        self._cancel_custom_input_job()
+        if getattr(self, "_anger_pilot_active", False):
+            self._anger_pilot_exit(refresh=False)
         self._anger_preheat_invalidate()
         if self._editing_kind is not None:
             self._finish_editing(restore_focus=True)

@@ -5,9 +5,13 @@
 !/start-overlay.cmd
 !/stop-overlay.cmd
 !/collect-diagnostics.cmd
+!/packaging/
 !/eu4overlay/
 !/eu4coalition/
 !/runtime/
+!/tools/
+/tools/*
+!/tools/generate_guide_asset.py
 
 # 生成的 Python 缓存
 __pycache__/
@@ -22,6 +26,7 @@ __pycache__/
 /eu4overlay/assets/flags/*
 !/eu4overlay/assets/flags/*.png
 !/eu4overlay/assets/flags/manifest.json
+!/eu4overlay/assets/guide_page_light_614_*.png
 
 # eu4coalition：只收服务入口、package.json、lib 源码、
 # 随包运行时桥/psutil 与 rakaly；test、README 等开发材料不跟踪

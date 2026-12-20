@@ -578,10 +578,20 @@ SLIDER_TRACK_BOTTOM = 280.0     # rail bottom at 416x320 (222 px tall)
 SLIDER_KNOB_R = 11.0            # porcelain pearl, 22 px diameter
 SLIDER_HIT_HALF_W = 22.0        # comfortable 44 px hit corridor
 SLIDER_HIT_TOP = 54.0           # 4 px clear of pacify hit bottom (50)
-SLIDER_HIT_BOTTOM = 310.0       # includes the "裁军" label row
+SLIDER_HIT_BOTTOM = 310.0       # includes the bottom button row
 SLIDER_LABEL_CY = 298.0
 SLIDER_DETENT_TOL = 0.035       # ±7 px of the 200 px knob travel
 SLIDER_MIN_HEIGHT = 240.0       # smaller canvases hide the slider
+
+# Page-2 bottom snapshot button ("调教AI"), painted where the old
+# "清零 · 裁军" caption used to sit (centred on SLIDER_LABEL_CY).  The button
+# owns its own hit rectangle; the card excludes that rectangle from the
+# slider corridor so a button click can never start a slider drag.
+PILOT_BUTTON_LABEL = "调教AI"
+PILOT_BUTTON_HALF_W = 27.0      # drawn frosted pill: 54 px wide
+PILOT_BUTTON_HALF_H = 10.5      # 21 px tall -> radius 10.5
+PILOT_BUTTON_HIT_HALF_W = 30.0  # comfortable 60 px hit corridor
+PILOT_BUTTON_HIT_HALF_H = 12.0
 
 
 def _toggle_enabled(width, height, right_reserve) -> bool:
@@ -1008,6 +1018,59 @@ def _draw_pacify_button(canvas, K, clip, geom, on):
     over(_f32(255, 255, 255), gl * (0.55 if on else 0.38))
 
 
+def _draw_pilot_button(canvas, K, clip, geom, disabled):
+    """Small frosted azure pill behind the bottom "调教AI" caption.
+
+    Enabled: saturated azure glass with a white caption (drawn in the text
+    layer).  Disabled (the model's own no-intention / no-eligible lock):
+    pale porcelain pill with a muted caption.
+    """
+    if geom is None:
+        return
+    cx, cy = geom["cx"], geom["cy"]
+    hw, hh = geom["hw"], geom["hh"]
+    x0, x1, y0, y1 = geom["x0"], geom["x1"], geom["y0"], geom["y1"]
+    if disabled:
+        _blob(canvas, K, clip, cx, cy + 1.0, hw * 1.18, hh * 1.05, _c("#8FA3C2"), 0.15, decay=2.3)
+    else:
+        _blob(canvas, K, clip, cx, cy + 0.8, hw * 1.32, hh * 1.24, _c("#3D8BFF"), 0.28, decay=2.15)
+        _blob(canvas, K, clip, cx, cy, hw * 1.08, hh * 1.10, _c("#7FD4FF"), 0.20, decay=2.35)
+    reg = _region(canvas, K, x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0)
+    if reg is None:
+        return
+    ix0, iy0, ix1, iy1, px, py = reg
+    sub = canvas[iy0:iy1, ix0:ix1]
+    clip_s = clip[iy0:iy1, ix0:ix1] if clip is not None else 1.0
+    t = np.clip((py - y0) / max(1e-6, y1 - y0), 0.0, 1.0)
+    d = np.clip((px - cx) / hw, -1.0, 1.0)
+    r = min(hw, hh)
+    cov = _capsule_cov(py, px, cy, x0, x1, r, K)
+    vis = np.clip(cov * clip_s, 0.0, 1.0)
+    cov_in = _capsule_cov(py, px, cy, x0 + 0.9, x1 - 0.9, r - 0.9, K)
+    rim = np.clip(cov - cov_in, 0.0, 1.0)
+    if disabled:
+        track_stops = [(0.0, "#F7FAFE"), (0.45, "#E9EFF8"), (1.0, "#D2DDEC")]
+        rim_stops = [(0.0, "#FFFFFF"), (0.50, "#EEF3FA"), (1.0, "#9FB2CC")]
+        track_alpha, rim_alpha = 0.94, 0.90
+    else:
+        track_stops = [(0.0, "#8BD5FF"), (0.18, "#58AEFF"), (0.42, "#3184F6"), (0.68, "#205FE7"), (1.0, "#1746C9")]
+        rim_stops = [(0.0, "#EFFAFF"), (0.28, "#9CDDFF"), (0.64, "#4A9EF6"), (1.0, "#11379A")]
+        track_alpha, rim_alpha = 0.97, 0.94
+
+    def over(rgb, alpha):
+        sub[...] += (np.asarray(rgb, np.float32) - sub) * np.clip(alpha * clip_s, 0.0, 1.0)[..., None]
+
+    mult = (0.965 + 0.055 * np.exp(-((d + 0.22) / 0.55) ** 2)
+            - 0.045 * np.clip((np.abs(d) - 0.82) / 0.18, 0.0, 1.0) ** 2)
+    track_rgb = np.clip(_gradient(track_stops, t) * mult[..., None], 0.0, 255.0)
+    sub[...] += (track_rgb - sub) * (vis * track_alpha)[..., None]
+    over(_gradient(rim_stops, t), rim * rim_alpha)
+    hl = _capsule_cov(py, px, y0 + 2.6, x0 + 7.0, x1 - 7.0, 0.50, K)
+    over(_f32(255, 255, 255), hl * (0.70 if not disabled else 0.80))
+    gl = _ellipse_cov(px, py, x0 + 8.0, y0 + 5.0, 2.2, 1.05, K)
+    over(_f32(255, 255, 255), gl * (0.55 if not disabled else 0.35))
+
+
 # --------------------------------------------------------------------------- chart geometry
 def _trim_num(value: float) -> str:
     try:
@@ -1149,9 +1212,10 @@ def anger_slider_hit_rect(width, height, right_reserve=102):
     """Half-open logical hit rectangle of the bidirectional slider.
 
     At 416x320 this is ``(362, 54, 406, 310)``: a 44 px corridor around the
-    18 px rail, the 22 px knob and the "清零 · 裁军" label below it.  It is disjoint
-    from the pacify pill hit ``(352, 12, 414, 50)``.  Hidden sliders return
-    ``(0, 0, 0, 0)``.
+    18 px rail and the 22 px knob; the corridor nominally reaches y=310 but the
+    bottom button row is carved out by :func:`anger_pilot_button_rect` and the
+    card's hit test.  It is disjoint from the pacify pill hit
+    ``(352, 12, 414, 50)``.  Hidden sliders return ``(0, 0, 0, 0)``.
     """
     geom = _slider_geometry(width, height, right_reserve)
     return geom["hit"] if geom is not None else (0, 0, 0, 0)
@@ -1160,6 +1224,67 @@ def anger_slider_hit_rect(width, height, right_reserve=102):
 def anger_slider_hit(x, y, width, height, right_reserve=102) -> bool:
     """Whether logical output pixel (x, y) is on the drawdown slider."""
     return _point_in_rect(x, y, anger_slider_hit_rect(width, height, right_reserve))
+
+
+def _pilot_button_geometry(width, height, right_reserve=102):
+    """Internal geometry of the bottom "调教AI" button, or None when hidden.
+
+    The button is painted at the same ``label_cy`` as the old slider caption,
+    so drawing, the public hit rect and the card's Tk hit-testing share one
+    table.  At 416x320 the hit rect is ``(354, 286, 414, 310)``.
+    """
+    sg = _slider_geometry(width, height, right_reserve)
+    if sg is None:
+        return None
+    cx = float(sg["cx"])
+    cy = float(sg["label_cy"])
+    hw, hh = PILOT_BUTTON_HALF_W, PILOT_BUTTON_HALF_H
+    hit = (
+        int(round(cx - PILOT_BUTTON_HIT_HALF_W)),
+        int(round(cy - PILOT_BUTTON_HIT_HALF_H)),
+        int(round(cx + PILOT_BUTTON_HIT_HALF_W)),
+        int(round(cy + PILOT_BUTTON_HIT_HALF_H)),
+    )
+    return {
+        "cx": cx, "cy": cy, "hw": hw, "hh": hh,
+        "x0": cx - hw, "x1": cx + hw, "y0": cy - hh, "y1": cy + hh,
+        "hit": hit,
+    }
+
+
+def anger_pilot_button_rect(width, height, right_reserve=102):
+    """Logical half-open hit rectangle ``(x0, y0, x1, y1)`` of "调教AI".
+
+    The rectangle is aligned with the drawn caption centre (``label_cy``).
+    When the bottom controls are hidden the empty rectangle ``(0, 0, 0, 0)``
+    is returned.
+    """
+    geom = _pilot_button_geometry(width, height, right_reserve)
+    return geom["hit"] if geom is not None else (0, 0, 0, 0)
+
+
+def anger_pilot_button_pill_rect(width, height, right_reserve=102):
+    """Drawn pill rectangle ``(x0, y0, x1, y1)`` of the bottom button.
+
+    The base artwork uses this neutral pill; the card overlays the highlighted
+    azure state at exactly this position while the pilot snapshot is ACTIVE.
+    Returns floats in logical chart coordinates, or ``(0.0, 0.0, 0.0, 0.0)``.
+    """
+    geom = _pilot_button_geometry(width, height, right_reserve)
+    if geom is None:
+        return (0.0, 0.0, 0.0, 0.0)
+    return (float(geom["x0"]), float(geom["y0"]), float(geom["x1"]), float(geom["y1"]))
+
+
+def anger_pilot_button_hit(x, y, width, height, right_reserve=102) -> bool:
+    """Whether logical output pixel (x, y) is on the "调教AI" button."""
+    return _point_in_rect(x, y, anger_pilot_button_rect(width, height, right_reserve))
+
+
+def anger_pilot_button_label_cy(width, height, right_reserve=102):
+    """Logical y of the drawn "调教AI" caption centre, or None when hidden."""
+    geom = _pilot_button_geometry(width, height, right_reserve)
+    return geom["cy"] if geom is not None else None
 
 
 def anger_slider_knob_cy(fraction, width, height, right_reserve=102):
@@ -1842,6 +1967,10 @@ def render_anger_chart(view, width, height, theme=LIGHT, right_reserve=0, pixel_
     # ---------------- embedded centred bidirectional slider (no slab / no backing panel)
     if slider_geom is not None:
         _draw_drawdown_slider(canvas, K, P, slider_geom, slider_pos, slider_detent, slider_locked)
+        # bottom snapshot button ("调教AI") at the slider caption position.
+        # The base artwork is ALWAYS the neutral/porcelain state; the card
+        # overlays a bright azure Tk pill only while the pilot is ACTIVE.
+        _draw_pilot_button(canvas, K, P, _pilot_button_geometry(width, height, reserve), True)
     # ---------------- embedded "外交安抚" pill, unchanged top-right control
     if has_reserve and pacify_geom is not None:
         _draw_pacify_button(canvas, K, P, pacify_geom, pacify_on)
@@ -2038,12 +2167,11 @@ def render_anger_chart(view, width, height, theme=LIGHT, right_reserve=0, pixel_
                 d.ellipse([S(gem_x - snap_r), S(det_y - snap_r), S(gem_x + snap_r), S(det_y + snap_r)],
                           outline=(255, 205, 211, 165), width=max(1, int(round(0.5 * vs * K))))
         label_font = _font("cn_b", int(round(10.6 * vs * K)))
-        if slider_locked:
-            label_fill, label_stroke = "#7F96B9", (249, 252, 255, 210)
-        else:
-            label_fill, label_stroke = "#3B5689", (249, 252, 255, 212)
-        _draw_tracked(d, S(sg["cx"]), S(sg["label_cy"]), "清零 · 裁军", label_font, label_fill,
-                      tracking=S(0.35 * vs), stroke_width=max(1, int(round(0.48 * vs * K))),
+        # Neutral caption in the base artwork; the bright active caption is
+        # painted by the card's Tk overlay only while ACTIVE.
+        label_fill, label_stroke = "#6F86A8", (249, 252, 255, 210)
+        _draw_tracked(d, S(sg["cx"]), S(sg["label_cy"]), PILOT_BUTTON_LABEL, label_font, label_fill,
+                      tracking=S(0.40 * vs), stroke_width=max(1, int(round(0.42 * vs * K))),
                       stroke_fill=label_stroke)
 
     # ---- embedded "外交安抚" pill: the only label is its four-character name
@@ -2080,6 +2208,10 @@ __all__ = [
     "render_anger_chart",
     "anger_slider_hit_rect",
     "anger_slider_hit",
+    "anger_pilot_button_rect",
+    "anger_pilot_button_pill_rect",
+    "anger_pilot_button_hit",
+    "anger_pilot_button_label_cy",
     "anger_slider_track_rect",
     "anger_slider_knob_cy",
     "anger_slider_fraction",

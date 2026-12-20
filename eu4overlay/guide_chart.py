@@ -13,11 +13,14 @@ third “世界排行” page; public API preserved for ``charts.py`` / the over
 from __future__ import annotations
 
 import copy
+import hashlib
+import io
 import json
 import math
 import threading
 import time
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
@@ -33,7 +36,7 @@ from .guide_heraldry import (GLAZE_STEEL, GLAZE_EMBER, big_formula, draw_crown, 
 # ==========================================================================
 # Shipped copy defaults (every render publishes the supplied guide dict)
 # ==========================================================================
-TITLE = "星盘手札"
+TITLE = "核心参数说明"
 SUBTITLE = "国力与愤怒 · 图解读本"
 CARD_COPY = [
     dict(tag="综合国力", numeral="I", title="兵力值", formula="S(X)", pal=GLAZE_STEEL,
@@ -654,6 +657,13 @@ def beads_k(reg: Region, pts_logical, r_log, color, alpha=1.0, step=0.22, offset
     n = max(2, int(total / step))
     X, Y = reg.grid()
     arr = np.zeros((reg.hp, reg.wp), np.float32)
+    # P0-02: one bead only reaches logical radius ``r_log + 0.5 / S`` (beyond
+    # that clamp01((r_log - dd) * S + 0.5) is exactly 0), so evaluate the very
+    # same float32 expression on a padded local window of the region grid and
+    # merge it with the same maximum.  Pixels outside the window would only
+    # have contributed max(arr, 0) == arr.
+    reach_px = (r_log + 0.5 / S) * S + 2.0
+    wp, hp, xp, yp = reg.wp, reg.hp, reg.xp, reg.yp
     for k in range(n + 1):
         d = total * k / n
         j = 1
@@ -662,8 +672,20 @@ def beads_k(reg: Region, pts_logical, r_log, color, alpha=1.0, step=0.22, offset
         t = (d - acc[j - 1]) / max(1e-6, acc[j] - acc[j - 1])
         px = pts_logical[j - 1][0] + (pts_logical[j][0] - pts_logical[j - 1][0]) * t
         py = pts_logical[j - 1][1] + (pts_logical[j][1] - pts_logical[j - 1][1]) * t + offset_y
-        dd = np.sqrt((X - px) ** 2 + (Y - py) ** 2)
-        arr = np.maximum(arr, clamp01((r_log - dd) * S + 0.5))
+        # Local column/row index window: pixel i is centred at (i + xp + 0.5) / S.
+        cx = px * S - xp - 0.5
+        cy = py * S - yp - 0.5
+        c0 = max(0, int(math.floor(cx - reach_px)))
+        c1 = min(wp, int(math.ceil(cx + reach_px)) + 1)
+        r0 = max(0, int(math.floor(cy - reach_px)))
+        r1 = min(hp, int(math.ceil(cy + reach_px)) + 1)
+        if c1 <= c0 or r1 <= r0:
+            continue
+        xs = X[r0:r1, c0:c1]
+        ys = Y[r0:r1, c0:c1]
+        dd = np.sqrt((xs - px) ** 2 + (ys - py) ** 2)
+        local = clamp01((r_log - dd) * S + 0.5)
+        np.maximum(arr[r0:r1, c0:c1], local, out=arr[r0:r1, c0:c1])
     reg.blend(color, arr * alpha, "normal")
 
 
@@ -1374,8 +1396,82 @@ def _json_key(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))
 
 
+# ==========================================================================
+# P0-01: shipped default page (614 x 475, LIGHT, current guide_view copy)
+# ==========================================================================
+# The production guide page is always cm.guide_view(model) at 614 px with the
+# LIGHT theme.  A byte-exact PNG of that approved render ships in
+# ``eu4overlay/assets`` so the first open of page 4 only verifies + decodes a
+# picture.  Everything else (other widths, themes, edited copy, a missing or
+# damaged file) falls back to the live renderer below.
+#
+# Fingerprints are recorded here as code constants on purpose (no manifest
+# read, no extra dependency):
+#   * GUIDE_RENDERER_VERSION identifies the painting code.  Bump it whenever a
+#     renderer change could alter default pixels, regenerate the asset with
+#     ``tools/generate_guide_asset.py`` and update the constants below; until
+#     then the old ``GUIDE_ASSET_RENDERER_VERSION`` no longer matches and the
+#     page is painted dynamically.
+#   * GUIDE_ASSET_GUIDE_SHA256 = sha256 of the canonical guide JSON passed to
+#     the renderer (here: the shipped ``coalition_model.guide_view`` copy).
+#   * GUIDE_ASSET_THEME_SHA256 = sha256 of the canonical LIGHT theme JSON.
+#   * GUIDE_ASSET_PIXEL_SHA256 = sha256 of the decoded RGB pixels; it equals
+        #     the frozen dynamic-render SHA (42a693b2...) so the asset is pixel-for-
+#     pixel the approved page.
+#   * GUIDE_ASSET_FILE_SHA256 = sha256 of the PNG file bytes (integrity).
+GUIDE_RENDERER_VERSION = "r2"
+GUIDE_ASSET_FILENAME = "guide_page_light_614_r2.png"
+GUIDE_ASSET_RENDERER_VERSION = "r2"
+GUIDE_ASSET_WIDTH = 614
+GUIDE_ASSET_HEIGHT = 475
+GUIDE_ASSET_DIR = Path(__file__).resolve().parent / "assets"
+GUIDE_ASSET_GUIDE_SHA256 = "8418e40da20d902c7cf52bb789e29fc93e03c372efb158fb0ad06fde54021f1f"
+GUIDE_ASSET_THEME_SHA256 = "c2612f9832a325c6f1ebb843645aea45b9337dfa2c3d16ec81642800b3f5666f"
+GUIDE_ASSET_PIXEL_SHA256 = "42a693b265c8f26ac39fce3bfc33258088f11d06e1d6af0e6a668d1ae15d4f54"
+GUIDE_ASSET_FILE_SHA256 = "f6d80802409a274b315a7445a13f3dec667d02352aff769edc4625b3aca48d8d"
+
+
+def _shipped_guide_asset(guide_key: str, width: int, theme_key: str) -> Image.Image | None:
+    """Return the decoded shipped default page, or ``None`` to paint live.
+
+    The asset is only served when renderer version, width, canonical guide
+    JSON and canonical theme JSON all match the recorded fingerprints AND the
+    PNG file hash, format, mode, dimensions and decoded pixel hash verify.
+    Any mismatch, missing file or decode error means "fall back to dynamic".
+    """
+    try:
+        if GUIDE_ASSET_RENDERER_VERSION != GUIDE_RENDERER_VERSION:
+            return None
+        if int(width) != GUIDE_ASSET_WIDTH:
+            return None
+        if hashlib.sha256(guide_key.encode("utf-8")).hexdigest() != GUIDE_ASSET_GUIDE_SHA256:
+            return None
+        if hashlib.sha256(theme_key.encode("utf-8")).hexdigest() != GUIDE_ASSET_THEME_SHA256:
+            return None
+        raw = (GUIDE_ASSET_DIR / GUIDE_ASSET_FILENAME).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != GUIDE_ASSET_FILE_SHA256:
+            return None
+        with Image.open(io.BytesIO(raw)) as probe:
+            if probe.format != "PNG" or probe.size != (GUIDE_ASSET_WIDTH, GUIDE_ASSET_HEIGHT) or probe.mode != "RGB":
+                return None
+            probe.load()
+            img = probe.convert("RGB")
+        if img.size != (W, H) or img.mode != "RGB":
+            return None
+        if hashlib.sha256(img.tobytes()).hexdigest() != GUIDE_ASSET_PIXEL_SHA256:
+            return None
+        return img
+    except Exception:
+        return None
+
+
 @lru_cache(maxsize=8)
 def _render_cached(guide_key: str, width: int, theme_key: str) -> Image.Image:
+    # P0-01: the approved default page is decoded from the bundled PNG; every
+    # other key (or any asset problem) paints live through the QA renderer.
+    shipped = _shipped_guide_asset(guide_key, width, theme_key)
+    if shipped is not None:
+        return shipped
     guide = json.loads(guide_key)
     theme = json.loads(theme_key)
     img, _meta = render_guide_with_meta(guide, width=width, theme=theme, output_scale=1)
@@ -1387,6 +1483,9 @@ def render_guide_chart(guide: dict[str, Any], width: int = 614, theme: dict[str,
 
     Cache key = exact canonical guide JSON + width + theme JSON (8 entries).
     Any copy change invalidates the key; each caller gets its own image.
+    A key miss first tries the verified shipped PNG for the approved default
+    (614 px / LIGHT / current guide_view copy); everything else is painted by
+    :func:`render_guide_with_meta`, which itself always renders live.
     """
     key = _json_key(guide if isinstance(guide, dict) else {})
     tkey = _json_key(theme if isinstance(theme, dict) else LIGHT)
