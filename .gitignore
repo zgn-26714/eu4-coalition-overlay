@@ -5,6 +5,7 @@
 !/start-overlay.cmd
 !/stop-overlay.cmd
 !/collect-diagnostics.cmd
+!/README.md
 !/packaging/
 !/eu4overlay/
 !/eu4coalition/

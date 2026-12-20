@@ -135,30 +135,39 @@ function Get-UserGuide {
     param([string]$Mode)
     $commonTail = @"
 
+
 操作：
 - 进入 EU4 后按 F8 显示 / 隐藏悬浮窗卡片。
 - 按 Ctrl+Alt+Q 退出；需要强制停止时双击 stop-overlay.cmd。
 - 卡片右上角“故障诊断”按钮会生成脱敏诊断包并自动打开所在文件夹。
 - 日志默认位于 %LOCALAPPDATA%\EU4CoalitionOverlay\logs\。
+- 首次读取存档可能需要几秒，请稍候，不要重复点击启动。
 
 注意：
-- 请先完整解压，不要在压缩包预览窗口里直接运行。
-- 仅支持 Windows 10/11 x64；游戏路径、存档路径会自动寻找。
+- 请先完整解压到普通文件夹，不要在压缩包预览窗口里直接运行。
+- 请保持整个文件夹完整：不要只把 start-overlay.cmd 单独拖到别处运行，也不要删除或单独移动同目录的 runtime、eu4overlay、eu4coalition 等文件夹。
+- 仅支持 Windows 10/11 x64；游戏路径、存档路径会自动寻找，一般无需手动配置。
 "@
     if ($Mode -eq 'full') {
         $fullGuide = @"
-EU4 包围网观察 · 完整运行时版
+EU4 包围网观察 · 完整运行时版（$($script:Version)）
 
 本版本已内置全部运行环境（Python、Node.js、Pillow、NumPy），解压后无需联网、无需安装任何依赖。
 
+当前为开发版，功能和数值口径可能继续调整，欢迎反馈问题。
+
 启动：
-1. 将整个压缩包解压到任意文件夹。
-2. 双击 start-overlay.cmd。程序在后台启动，默认隐藏，等待 F8。
+1. 将整个压缩包解压到任意普通文件夹，例如 D:\EU4Coalition 或桌面。
+2. 打开解压后的文件夹，双击 start-overlay.cmd。
+   - 可能会短暂闪过一个黑色命令窗口，属于正常现象。
+   - 程序随后在后台隐藏运行，不弹出主窗口是正常的，不是没有启动。
+   - 本版本首次运行无需联网。
+   - 如果 Windows SmartScreen 或安全软件提示，请先确认压缩包来源可信，再选择“仍要运行 / 允许访问”。
 "@
         return $fullGuide + $commonTail
     }
     $lightGuide = @"
-EU4 包围网观察 · 轻量版
+EU4 包围网观察 · 轻量版（$($script:Version)）
 
 本版本体积小，首次启动时会自动联网下载运行环境（约 95 MB 下载量，安装完成后约 230 MB 磁盘占用）：
   - Python 3.12.10 便携运行环境（含 Tcl/Tk 与 pip，不写注册表、不与系统已装 Python 冲突）
@@ -166,16 +175,18 @@ EU4 包围网观察 · 轻量版
   - Pillow 12.3.0 图像库
   - NumPy 2.3.5 数值计算库
 
+当前为开发版，功能和数值口径可能继续调整，欢迎反馈问题。
+
 首次启动：
-1. 将整个压缩包解压到任意文件夹（确保该目录可写）。
-2. 保持联网，双击 start-overlay.cmd。
-3. 会弹出“首次运行准备”进度窗口，依次显示当前正在下载的组件、文件大小和百分比。
-4. 下载、安装并校验完成后会自动启动悬浮窗；之后再次运行不需要联网。
-5. 若中途失败或被取消，再次双击 start-overlay.cmd 即可重试（已下载并通过校验的文件会复用）。
-6. 下载日志位于 %LOCALAPPDATA%\EU4CoalitionOverlay\logs\bootstrap.log。
+1. 将整个压缩包解压到任意普通可写文件夹；不要在压缩包预览窗口里直接运行，也不要只单独复制 start-overlay.cmd。
+2. 保持联网，双击 start-overlay.cmd。可能会短暂闪过黑色命令窗口，属于正常现象。
+3. 随后会弹出“首次运行准备”进度窗口，依次显示当前正在下载的组件、文件大小和百分比。
+4. 下载、安装并校验完成后会自动启动悬浮窗；首次安装通常约 1–3 分钟（取决于网速），之后再次运行不需要联网。
+5. 若中途失败或被取消，再次双击 start-overlay.cmd 即可重试（已下载并通过校验的文件会复用，不需要重下已完成的部分）。
+6. 若进度窗口长时间不动或失败，请查看日志 %LOCALAPPDATA%\EU4CoalitionOverlay\logs\bootstrap.log；如果安全软件拦截，请先确认压缩包来源可信再允许运行，不要直接关闭杀毒软件。
+7. 如需离线使用，请下载完整运行时版；如需重新下载运行环境，可删除 runtime 文件夹后重新双击 start-overlay.cmd。
 
 下载来源：优先 python-build-standalone（GitHub）/ nodejs.org / PyPI，失败时自动切换 npmmirror 与清华 PyPI 镜像。
-如需离线部署或重新准备环境，可删除 runtime 文件夹后重新运行 start-overlay.cmd。
 "@
     return $lightGuide + $commonTail
 }
