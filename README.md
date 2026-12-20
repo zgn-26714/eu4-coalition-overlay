@@ -17,7 +17,7 @@
 
 ## 下载
 
-请前往本仓库的 [Releases](../../releases) 页面下载最新开发版。每个版本提供两个压缩包：
+请前往本仓库的 [Releases](https://github.com/zgn-26714/eu4-coalition-overlay/releases) 页面下载最新开发版。每个版本提供两个压缩包：
 
 | 发行包 | 大小 | 适合谁 |
 |---|---:|---|
